@@ -92,17 +92,12 @@
     </Style>
     <Style x:Key="LivePlayerCard" TargetType="{x:Type Border}">
         <Setter Property="Height" Value="92" />
-        <Setter Property="Margin" Value="0,0,0,6" />
         <Setter Property="Padding" Value="10,8" />
         <Setter Property="Background" Value="{DynamicResource MainContentForegroundDrawingBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="10" />
         <Style.Triggers>
-            <DataTrigger Binding="{Binding IsLocalPlayer}" Value="True">
-                <Setter Property="BorderBrush" Value="{DynamicResource InfoBrush}" />
-                <Setter Property="BorderThickness" Value="2" />
-            </DataTrigger>
             <DataTrigger Binding="{Binding IsHidden}" Value="True">
                 <Setter Property="Opacity" Value="0.78" />
             </DataTrigger>
@@ -111,8 +106,6 @@
             </DataTrigger>
             <DataTrigger Binding="{Binding IsSelected}" Value="True">
                 <Setter Property="Background" Value="{DynamicResource SecondaryRegionBrush}" />
-                <Setter Property="BorderBrush" Value="{DynamicResource InfoBrush}" />
-                <Setter Property="BorderThickness" Value="2" />
             </DataTrigger>
         </Style.Triggers>
     </Style>
@@ -188,7 +181,7 @@
         </Setter>
     </Style>
     <DataTemplate x:Key="LivePlayerTemplate">
-        <StackPanel>
+        <Grid Margin="0,0,0,6">
             <Border AutomationProperties.Name="{Binding DisplayName}" Style="{StaticResource LivePlayerCard}">
                 <Grid>
                     <Grid.RowDefinitions>
@@ -461,7 +454,8 @@
                             Height="9"
                             VerticalAlignment="Top"
                             ItemsSource="{Binding RecentResults}"
-                            SnapsToDevicePixels="True">
+                            SnapsToDevicePixels="True"
+                            UseLayoutRounding="True">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
                                     <UniformGrid Columns="20" Rows="1" />
@@ -517,6 +511,30 @@
                     </Grid>
                 </Grid>
             </Border>
-        </StackPanel>
+            <Border
+                x:Name="LivePlayerHighlightBorder"
+                BorderThickness="2"
+                CornerRadius="10"
+                IsHitTestVisible="False">
+                <Border.Style>
+                    <Style TargetType="{x:Type Border}">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Setter Property="BorderBrush" Value="{DynamicResource InfoBrush}" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsLocalPlayer}" Value="True">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding HasError}" Value="True">
+                                <Setter Property="BorderBrush" Value="#D85C5C" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                <Setter Property="Visibility" Value="Visible" />
+                                <Setter Property="BorderBrush" Value="{DynamicResource InfoBrush}" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+            </Border>
+        </Grid>
     </DataTemplate>
 </ResourceDictionary>

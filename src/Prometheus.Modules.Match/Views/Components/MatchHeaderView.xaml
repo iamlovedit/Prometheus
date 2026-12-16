@@ -54,7 +54,10 @@
                             Margin="0,0,7,0"
                             VerticalAlignment="Center"
                             Fill="{DynamicResource InfoBrush}" />
-                        <TextBlock FontWeight="SemiBold" Text="{Binding DataStatusText}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            FontWeight="SemiBold"
+                            Text="{Binding DataStatusText}" />
                     </StackPanel>
                 </Border>
             </StackPanel>

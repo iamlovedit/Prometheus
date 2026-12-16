@@ -69,7 +69,10 @@
                                 </Style>
                             </Ellipse.Style>
                         </Ellipse>
-                        <TextBlock FontWeight="Bold" Text="{Binding ConnectionStatus}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            FontWeight="Bold"
+                            Text="{Binding ConnectionStatus}" />
                     </StackPanel>
                 </StackPanel>
                 <StackPanel

@@ -353,7 +353,11 @@
                                                 <Run Text="{Binding Preview.WinRate, Mode=OneWay}" />
                                             </TextBlock>
                                         </Grid>
-                                        <ItemsControl Margin="0,8,0,0" ItemsSource="{Binding Preview.Results}">
+                                        <ItemsControl
+                                            Margin="0,8,0,0"
+                                            ItemsSource="{Binding Preview.Results}"
+                                            SnapsToDevicePixels="True"
+                                            UseLayoutRounding="True">
                                             <ItemsControl.ItemsPanel>
                                                 <ItemsPanelTemplate>
                                                     <UniformGrid Columns="10" />
@@ -392,6 +396,7 @@
                                                     Fill="{DynamicResource SuccessBrush}" />
                                                 <TextBlock
                                                     Margin="5,0,12,0"
+                                                    VerticalAlignment="Center"
                                                     Style="{DynamicResource PageCaption}"
                                                     Text="{DynamicResource Career.Preview.Win}" />
                                                 <Ellipse
@@ -401,11 +406,13 @@
                                                     Fill="{DynamicResource DangerBrush}" />
                                                 <TextBlock
                                                     Margin="5,0,0,0"
+                                                    VerticalAlignment="Center"
                                                     Style="{DynamicResource PageCaption}"
                                                     Text="{DynamicResource Career.Preview.Loss}" />
                                             </StackPanel>
                                             <TextBlock
                                                 Grid.Column="1"
+                                                VerticalAlignment="Center"
                                                 Style="{DynamicResource PageCaption}"
                                                 Text="{DynamicResource Career.Preview.Order}" />
                                         </Grid>
