@@ -20,7 +20,7 @@ namespace Prometheus.Services.Client
     /// </summary>
     public partial class MatchService
     {
-        private void TriggerAutomation(PhaseContext context)
+        private void TriggerAutomation(PhaseContext context, bool championSelectUpdated = false)
         {
             if (!IsCurrentPhase(context))
             {
@@ -52,11 +52,11 @@ namespace Prometheus.Services.Client
             if (context.Phase == GameflowPhase.ChampSelect &&
                 AutomationSettings.AutoSwapAramBench)
             {
-                StartAutoAramBenchSwap(context);
+                StartAutoAramBenchSwap(context, championSelectUpdated);
             }
             else
             {
-                CancelAutoAramBenchSwap(resetState: true);
+                CancelAutoAramBenchSwap();
             }
 
             if (context.Phase == GameflowPhase.ChampSelect &&
@@ -71,59 +71,117 @@ namespace Prometheus.Services.Client
             }
         }
 
-        private void StartAutoAramBenchSwap(PhaseContext context)
-        {
-            var snapshot = GetCurrentSnapshot();
-            var preferredChampionIds = AutomationSettings.PreferredAramChampionIds?
-                .Where(championId => championId > 0)
-                .Distinct()
-                .ToArray() ?? [];
-            var stateSignature = BuildAramBenchSwapState(
-                context, snapshot, preferredChampionIds);
-            var targetChampionId = FindPreferredAramBenchChampion(
-                snapshot, preferredChampionIds);
-            var shouldRefreshUntilReady = targetChampionId <= 0 &&
-                                          ShouldRefreshAramBenchUntilReady(
-                                              snapshot, preferredChampionIds);
+        // A lobby update or a teammate changing another bench slot must not
+        // interrupt a swap while the same target is still the best choice.
+        private readonly record struct AramBenchSwapState(
+            long PhaseInstance, int LocalChampionId, int TargetChampionId);
 
-            CancellationTokenSource previousCts = null;
+        private sealed class AramBenchSwapWork(AramBenchSwapState state, bool isRecovery)
+        {
+            public AramBenchSwapState State { get; } = state;
+            public bool IsRecovery { get; } = isRecovery;
+            public bool CanRecover { get; set; }
+            public TaskCompletionSource Confirmed { get; } =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private static int GetLocalAramChampion(ChampionSelectSnapshot session)
+        {
+            return session?.MyTeam?.FirstOrDefault(member =>
+                member?.CellId == session.LocalPlayerCellId)?.ChampionId ?? 0;
+        }
+
+        private AramBenchSwapState? GetAramBenchSwapState(
+            PhaseContext context, LiveMatchSnapshot snapshot)
+        {
+            if (context.Phase != GameflowPhase.ChampSelect ||
+                snapshot.ConnectionState != ConnectionState.Connected ||
+                !AutomationSettings.AutoSwapAramBench)
+            {
+                return null;
+            }
+
+            var preferred = AutomationSettings.PreferredAramChampionIds;
+            var session = snapshot.ChampionSelect;
+            var current = GetLocalAramChampion(session);
+            if (preferred is null || preferred.Count == 0 ||
+                (current > 0 && preferred.Contains(current)))
+            {
+                return null;
+            }
+
+            var mode = GameModeResolver.Classify(snapshot);
+            if (mode is not (GameModeKind.Aram or GameModeKind.HextechAram))
+            {
+                // A visible bench warrants rechecking missing queue data, but
+                // never authorizes a swap until the mode has been confirmed.
+                return mode == GameModeKind.Unknown && session?.BenchEnabled == true
+                    ? new AramBenchSwapState(context.Instance, current, 0)
+                    : null;
+            }
+
+            var target = 0;
+            if (current > 0 && session.BenchEnabled)
+            {
+                var bench = (session.BenchChampions ?? [])
+                    .Where(champion => champion?.ChampionId > 0)
+                    .Select(champion => champion.ChampionId)
+                    .ToHashSet();
+                target = preferred.FirstOrDefault(bench.Contains);
+            }
+
+            // A zero target waits for the initial assignment or a bench update.
+            return new AramBenchSwapState(context.Instance, current, target);
+        }
+
+        private void StartAutoAramBenchSwap(PhaseContext context, bool championSelectUpdated = false)
+        {
+            CancellationTokenSource previousCts;
             lock (_stateSync)
             {
-                if (!_started || context.Version != _phaseVersion ||
-                    context.Token.IsCancellationRequested ||
-                    !AutomationSettings.AutoSwapAramBench ||
-                    string.Equals(_lastAramBenchSwapState, stateSignature,
-                        StringComparison.Ordinal) ||
-                    (string.Equals(_aramBenchSwapFailedState, stateSignature,
-                        StringComparison.Ordinal) && _aramBenchSwapFailureRetryConsumed))
+                // Events may arrive before HTTP initialization. Leave the target
+                // eligible for the connection's first successful refresh.
+                if (!IsCurrentPhase(context) || !_leagueClient.Connected ||
+                    !_httpService.IsInitialized)
+                {
+                    return;
+                }
+
+                var snapshot = GetCurrentSnapshot();
+                var previous = _aramBenchSwap;
+                if (previous is { State.TargetChampionId: > 0 } &&
+                    previous.State.PhaseInstance == context.Instance &&
+                    GetLocalAramChampion(snapshot.ChampionSelect) == previous.State.TargetChampionId)
+                {
+                    // The websocket update can precede the POST response. Let the
+                    // write finish instead of cancelling it on its own result.
+                    _aramBenchSwap = null;
+                    previous.Confirmed.TrySetResult();
+                    return;
+                }
+
+                // After the bounded retry window, a fresh champion-select event
+                // can re-arm the unchanged target once. Never start a second writer.
+                var state = GetAramBenchSwapState(context, snapshot);
+                var recovery = previous?.State == state;
+                if (recovery && (!championSelectUpdated || previous?.CanRecover != true))
                 {
                     return;
                 }
 
                 previousCts = _aramBenchSwapAutomationCts;
                 _aramBenchSwapAutomationCts = null;
-                _lastAramBenchSwapState = stateSignature;
+                _aramBenchSwap = null;
 
-                if (targetChampionId > 0)
+                if (state is { } active)
                 {
+                    _aramBenchSwap = new AramBenchSwapWork(active, recovery);
                     _aramBenchSwapAutomationCts =
                         CancellationTokenSource.CreateLinkedTokenSource(context.Token);
                     var token = _aramBenchSwapAutomationCts.Token;
-                    _aramBenchSwapAutomationTask = RunAramBenchSwapAsync(
-                        context,
-                        stateSignature,
-                        targetChampionId,
-                        token);
-                }
-                else if (shouldRefreshUntilReady)
-                {
-                    _aramBenchSwapAutomationCts =
-                        CancellationTokenSource.CreateLinkedTokenSource(context.Token);
-                    var token = _aramBenchSwapAutomationCts.Token;
-                    _aramBenchSwapAutomationTask = RefreshAramBenchUntilReadyAsync(
-                        context,
-                        stateSignature,
-                        token);
+                    _aramBenchSwapAutomationTask = active.TargetChampionId > 0
+                        ? RunAramBenchSwapAsync(context, _aramBenchSwap, token)
+                        : RefreshAramBenchUntilReadyAsync(context, token);
                 }
             }
 
@@ -133,100 +191,143 @@ namespace Prometheus.Services.Client
 
         private async Task RefreshAramBenchUntilReadyAsync(
             PhaseContext context,
-            string stateSignature,
             CancellationToken cancellationToken)
         {
             foreach (var delay in AramBenchReadinessRefreshDelays)
             {
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                if (!IsCurrentAramBenchReadinessState(context, stateSignature) ||
-                    !_leagueClient.Connected || !_httpService.IsInitialized)
-                {
-                    return;
-                }
-
-                ChampionSelectSnapshot championSelect;
-                try
-                {
-                    championSelect = await _gameService.GetChampionSelectSnapshotAsync(
-                        cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception exception)
-                {
-                    _logger.Debug(
-                        "Unable to refresh ARAM champion-select readiness. ErrorType={ErrorType}",
-                        exception.GetType().Name);
-                    continue;
-                }
-
-                if (championSelect is null ||
-                    !IsCurrentAramBenchReadinessState(context, stateSignature))
-                {
-                    continue;
-                }
-
-                NormalizeChampionSelect(championSelect);
-                PublishResourceUpdate(snapshot =>
-                {
-                    snapshot.ChampionSelect = championSelect;
-                    return snapshot;
-                });
-
-                var preferredChampionIds = AutomationSettings.PreferredAramChampionIds?
-                    .Where(championId => championId > 0)
-                    .Distinct()
-                    .ToArray() ?? [];
-                var refreshedStateSignature = BuildAramBenchSwapState(
-                    context, GetCurrentSnapshot(), preferredChampionIds);
-                if (string.Equals(stateSignature, refreshedStateSignature,
-                        StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                StartAutoAramBenchSwap(context);
-                return;
+                await RefreshAramBenchAsync(context, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        private async Task<bool> RefreshAramBenchAsync(
+            PhaseContext context, CancellationToken cancellationToken)
+        {
+            if (!IsCurrentPhase(context) || !AutomationSettings.AutoSwapAramBench ||
+                !_leagueClient.Connected || !_httpService.IsInitialized)
+            {
+                return false;
+            }
+
+            var previous = GetCurrentSnapshot();
+            GameflowSessionSnapshot gameflow = null;
+            ChampionSelectSnapshot bench = null;
+            try
+            {
+                if (GameModeResolver.Classify(previous) == GameModeKind.Unknown)
+                {
+                    gameflow = await _gameService.GetGameflowSessionSnapshotAsync(
+                        cancellationToken).ConfigureAwait(false);
+                    if (ParsePhase(gameflow?.Phase) != GameflowPhase.ChampSelect)
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    bench = await _gameService.GetChampionSelectSnapshotAsync(
+                        cancellationToken).ConfigureAwait(false);
+                    if (bench is null)
+                    {
+                        return false;
+                    }
+
+                    NormalizeChampionSelect(bench);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _logger.Debug(
+                    "Unable to refresh the ARAM bench. ErrorType={ErrorType}",
+                    exception.GetType().Name);
+                return false;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!IsCurrentPhase(context))
+            {
+                return false;
+            }
+
+            PublishResourceUpdate(snapshot =>
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                if (gameflow is not null &&
+                    ReferenceEquals(snapshot.GameflowSession, previous.GameflowSession))
+                {
+                    snapshot.GameflowSession = gameflow;
+                    return snapshot;
+                }
+
+                if (bench is not null &&
+                    ReferenceEquals(snapshot.ChampionSelect, previous.ChampionSelect))
+                {
+                    snapshot.ChampionSelect = bench;
+                    return snapshot;
+                }
+
+                return null;
+            });
+
+            StartAutoAramBenchSwap(context);
+            ScheduleRosterRefresh();
+            return true;
         }
 
         private async Task RunAramBenchSwapAsync(
             PhaseContext context,
-            string stateSignature,
-            int championId,
+            AramBenchSwapWork work,
             CancellationToken cancellationToken)
         {
+            var championId = work.State.TargetChampionId;
+            var confirmed = work.Confirmed.Task;
             var operationId = Guid.NewGuid();
             var stopwatch = Stopwatch.StartNew();
             var attemptCount = 0;
+            var accepted = false;
             Exception lastError = null;
 
             try
             {
-                for (var attempt = 0; attempt < AramBenchSwapRetryDelays.Length; attempt++)
+                var limit = work.IsRecovery ? 1 : AramBenchSwapRetryDelays.Length;
+                for (var index = 0; index <= limit; index++)
                 {
-                    var delay = AramBenchSwapRetryDelays[attempt];
+                    // A 2xx only acknowledges the request. Wait for the local
+                    // champion to change, then read the bench before any retry.
+                    var checkOnly = index == limit;
+                    var delay = checkOnly
+                        ? TimeSpan.FromMilliseconds(500)
+                        : AramBenchSwapRetryDelays[index];
                     if (delay > TimeSpan.Zero)
                     {
-                        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                        await Task.WhenAny(confirmed, Task.Delay(delay, cancellationToken))
+                            .ConfigureAwait(false);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (confirmed.IsCompleted)
+                        {
+                            break;
+                        }
+
+                        if (!await RefreshAramBenchAsync(context, cancellationToken)
+                                .ConfigureAwait(false))
+                        {
+                            continue;
+                        }
                     }
 
-                    if (!IsCurrentAramBenchSwapState(
-                            context, stateSignature, championId))
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (checkOnly || confirmed.IsCompleted || !IsCurrentPhase(context) ||
+                        GetAramBenchSwapState(context, GetCurrentSnapshot()) != work.State)
                     {
-                        LogAramBenchSwapResult(
-                            LogEventLevel.Information,
-                            "Cancelled",
-                            operationId,
-                            context,
-                            championId,
-                            attemptCount,
-                            stopwatch.ElapsedMilliseconds,
-                            "Automatic ARAM champion swap was cancelled because the bench changed.");
-                        return;
+                        break;
                     }
 
                     if (!_leagueClient.Connected || !_httpService.IsInitialized)
@@ -248,16 +349,8 @@ namespace Prometheus.Services.Client
                     {
                         await _gameService.SwapAramBenchChampionAsync(
                             championId, cancellationToken).ConfigureAwait(false);
-                        LogAramBenchSwapResult(
-                            LogEventLevel.Information,
-                            "Succeeded",
-                            operationId,
-                            context,
-                            championId,
-                            attemptCount,
-                            stopwatch.ElapsedMilliseconds,
-                            "Automatic ARAM champion swap request was accepted.");
-                        return;
+                        accepted = true;
+                        lastError = null;
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -266,211 +359,57 @@ namespace Prometheus.Services.Client
                     catch (Exception exception)
                     {
                         lastError = exception;
-                        Log.Debug(exception,
-                            "Automatic ARAM bench swap attempt {AttemptCount} failed for champion {ChampionId}",
-                            attemptCount, championId);
+                        _logger.Debug(
+                            "ARAM bench swap {OperationId} attempt {AttemptCount} failed for champion {ChampionId}. ErrorType={ErrorType}",
+                            operationId, attemptCount, championId, exception.GetType().Name);
                     }
-                }
-
-                if (lastError is not null &&
-                    IsCurrentAramBenchSwapState(context, stateSignature, championId))
-                {
-                    LogAramBenchSwapResult(
-                        LogEventLevel.Error,
-                        "Failed",
-                        operationId,
-                        context,
-                        championId,
-                        attemptCount,
-                        stopwatch.ElapsedMilliseconds,
-                        "Automatic ARAM champion swap failed.",
-                        lastError);
-                    AllowAramBenchSwapRetry(stateSignature);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                // The outcome below also handles confirmation racing with cancellation.
+            }
+
+            if (accepted && confirmed.IsCompletedSuccessfully)
+            {
                 LogAramBenchSwapResult(
-                    LogEventLevel.Information,
-                    "Cancelled",
-                    operationId,
-                    context,
-                    championId,
-                    attemptCount,
-                    stopwatch.ElapsedMilliseconds,
+                    LogEventLevel.Information, "Succeeded", operationId, context,
+                    championId, attemptCount, stopwatch.ElapsedMilliseconds,
+                    "Automatic ARAM champion swap was confirmed.");
+            }
+            else if (cancellationToken.IsCancellationRequested || !IsCurrentPhase(context) ||
+                     GetAramBenchSwapState(context, GetCurrentSnapshot()) != work.State)
+            {
+                LogAramBenchSwapResult(
+                    LogEventLevel.Information, "Cancelled", operationId, context,
+                    championId, attemptCount, stopwatch.ElapsedMilliseconds,
                     "Automatic ARAM champion swap was cancelled.");
             }
-        }
-
-        private void AllowAramBenchSwapRetry(string stateSignature)
-        {
-            lock (_stateSync)
+            else
             {
-                if (string.Equals(_lastAramBenchSwapState, stateSignature,
-                        StringComparison.Ordinal))
+                lock (_stateSync)
                 {
-                    if (string.Equals(_aramBenchSwapFailedState, stateSignature,
-                            StringComparison.Ordinal))
-                    {
-                        _aramBenchSwapFailureRetryConsumed = true;
-                    }
-                    else
-                    {
-                        _aramBenchSwapFailedState = stateSignature;
-                        _aramBenchSwapFailureRetryConsumed = false;
-                        _lastAramBenchSwapState = string.Empty;
-                    }
+                    work.CanRecover = !work.IsRecovery;
                 }
+
+                LogAramBenchSwapResult(
+                    LogEventLevel.Error, "Failed", operationId, context,
+                    championId, attemptCount, stopwatch.ElapsedMilliseconds,
+                    lastError is null
+                        ? "LCU did not confirm the requested ARAM champion."
+                        : "Automatic ARAM champion swap failed.",
+                    lastError);
             }
         }
 
-        private bool IsCurrentAramBenchSwapState(
-            PhaseContext context,
-            string stateSignature,
-            int championId)
-        {
-            if (!IsCurrentPhase(context) ||
-                context.Phase != GameflowPhase.ChampSelect ||
-                !AutomationSettings.AutoSwapAramBench)
-            {
-                return false;
-            }
-
-            var snapshot = GetCurrentSnapshot();
-            var preferredChampionIds = AutomationSettings.PreferredAramChampionIds?
-                .Where(id => id > 0)
-                .Distinct()
-                .ToArray() ?? [];
-            return string.Equals(
-                       stateSignature,
-                       BuildAramBenchSwapState(context, snapshot, preferredChampionIds),
-                       StringComparison.Ordinal) &&
-                   FindPreferredAramBenchChampion(snapshot, preferredChampionIds) == championId;
-        }
-
-        private bool IsCurrentAramBenchReadinessState(
-            PhaseContext context,
-            string stateSignature)
-        {
-            if (!IsCurrentPhase(context) ||
-                context.Phase != GameflowPhase.ChampSelect ||
-                !AutomationSettings.AutoSwapAramBench)
-            {
-                return false;
-            }
-
-            var snapshot = GetCurrentSnapshot();
-            var preferredChampionIds = AutomationSettings.PreferredAramChampionIds?
-                .Where(championId => championId > 0)
-                .Distinct()
-                .ToArray() ?? [];
-            return string.Equals(
-                       stateSignature,
-                       BuildAramBenchSwapState(context, snapshot, preferredChampionIds),
-                       StringComparison.Ordinal) &&
-                   FindPreferredAramBenchChampion(snapshot, preferredChampionIds) <= 0 &&
-                   ShouldRefreshAramBenchUntilReady(snapshot, preferredChampionIds);
-        }
-
-        private static bool ShouldRefreshAramBenchUntilReady(
-            LiveMatchSnapshot snapshot,
-            IReadOnlyList<int> preferredChampionIds)
-        {
-            if (snapshot is null || preferredChampionIds is null ||
-                preferredChampionIds.Count == 0 || !IsAramSession(snapshot))
-            {
-                return false;
-            }
-
-            var championSelect = snapshot.ChampionSelect;
-            var currentChampionId = championSelect?.MyTeam?.FirstOrDefault(member =>
-                    member?.CellId == championSelect.LocalPlayerCellId)?.ChampionId ?? 0;
-            return currentChampionId <= 0 ||
-                   !preferredChampionIds.Contains(currentChampionId);
-        }
-
-        private static int FindPreferredAramBenchChampion(
-            LiveMatchSnapshot snapshot,
-            IReadOnlyList<int> preferredChampionIds)
-        {
-            var championSelect = snapshot?.ChampionSelect;
-            if (championSelect is null || !championSelect.BenchEnabled ||
-                preferredChampionIds is null || preferredChampionIds.Count == 0 ||
-                !IsAramSession(snapshot))
-            {
-                return 0;
-            }
-
-            var currentChampionId = championSelect.MyTeam?.FirstOrDefault(member =>
-                    member?.CellId == championSelect.LocalPlayerCellId)?.ChampionId ?? 0;
-            if (currentChampionId <= 0 ||
-                preferredChampionIds.Contains(currentChampionId))
-            {
-                return 0;
-            }
-
-            var benchChampionIds = championSelect.BenchChampions?.Where(
-                    champion => champion is not null && champion.ChampionId > 0)
-                .Select(champion => champion.ChampionId)
-                .ToHashSet() ?? [];
-            return preferredChampionIds.FirstOrDefault(benchChampionIds.Contains);
-        }
-
-        private static bool IsAramSession(LiveMatchSnapshot snapshot)
-        {
-            return GameModeResolver.IsAram(snapshot);
-        }
-
-        private static string BuildAramBenchSwapState(
-            PhaseContext context,
-            LiveMatchSnapshot snapshot,
-            IReadOnlyList<int> preferredChampionIds)
-        {
-            var championSelect = snapshot?.ChampionSelect;
-            var gameData = snapshot?.GameflowSession?.GameData;
-            var lobbyConfig = snapshot?.Lobby?.GameConfig;
-            var matchmakingQueueId = snapshot?.Matchmaking?.Queue?.Id ?? 0;
-            var localChampionId = championSelect?.MyTeam?.FirstOrDefault(member =>
-                    member?.CellId == championSelect.LocalPlayerCellId)?.ChampionId ?? 0;
-            var builder = new StringBuilder()
-                .Append(context.Instance).Append('|')
-                .Append(gameData?.QueueId ?? 0).Append('|')
-                .Append(gameData?.MapId ?? 0).Append('|')
-                .Append(gameData?.GameMode).Append('|')
-                .Append(lobbyConfig?.QueueId ?? 0).Append('|')
-                .Append(lobbyConfig?.MapId ?? 0).Append('|')
-                .Append(lobbyConfig?.GameMode).Append('|')
-                .Append(matchmakingQueueId).Append('|')
-                .Append(championSelect?.BenchEnabled ?? false).Append('|')
-                .Append(localChampionId).Append('|');
-
-            foreach (var champion in championSelect?.BenchChampions ?? [])
-            {
-                builder.Append(champion?.ChampionId ?? 0).Append(',');
-            }
-
-            builder.Append('|');
-            foreach (var championId in preferredChampionIds ?? [])
-            {
-                builder.Append(championId).Append(',');
-            }
-
-            return builder.ToString();
-        }
-
-        private void CancelAutoAramBenchSwap(bool resetState)
+        private void CancelAutoAramBenchSwap()
         {
             CancellationTokenSource cancellationTokenSource;
             lock (_stateSync)
             {
                 cancellationTokenSource = _aramBenchSwapAutomationCts;
                 _aramBenchSwapAutomationCts = null;
-                if (resetState)
-                {
-                    _lastAramBenchSwapState = string.Empty;
-                    _aramBenchSwapFailedState = string.Empty;
-                    _aramBenchSwapFailureRetryConsumed = false;
-                }
+                _aramBenchSwap = null;
             }
 
             cancellationTokenSource?.Cancel();
@@ -490,6 +429,7 @@ namespace Prometheus.Services.Client
         {
             var properties = new Dictionary<string, object>
             {
+                ["ChampionId"] = championId,
                 ["TargetType"] = "Champion",
                 ["TargetId"] = championId,
                 ["GameflowPhase"] = context.RawPhase,
@@ -517,8 +457,7 @@ namespace Prometheus.Services.Client
                 operationId,
                 "MatchService",
                 displayMessage,
-                properties,
-                exception);
+                properties);
         }
 
         private void StartAutoChampionSelectAction(PhaseContext context)
@@ -1139,7 +1078,7 @@ namespace Prometheus.Services.Client
             if (args.PropertyName is nameof(IGameAutomationSettings.AutoSwapAramBench)
                 or nameof(IGameAutomationSettings.PreferredAramChampionIds))
             {
-                CancelAutoAramBenchSwap(resetState: true);
+                CancelAutoAramBenchSwap();
                 if (AutomationSettings.AutoSwapAramBench)
                 {
                     TriggerAutomation(GetCurrentPhaseContext());

@@ -67,6 +67,21 @@ public sealed class UpdateInstallerTests : IDisposable
             UpdateInstaller.PrepareStagingAsync(plan, (_, _) => false));
     }
 
+    [Fact]
+    public async Task PrepareStagingAsync_WhenPreparedFileChanged_RejectsBeforeSwap()
+    {
+        var plan = await CreatePlanAsync(archive =>
+            WriteEntry(archive, UpdateProtocol.DesktopExecutableName, [1]));
+        var prepared = plan.InstallRoot + ".update-staging-" + Guid.NewGuid().ToString("N");
+        await UpdatePackages.MaterializeFullAsync(plan.PackagePath, plan.TargetVersion, prepared);
+        plan.PreparedRoot = prepared;
+        plan.PreparedManifestSha256 = await UpdateSecurity.ComputeSha256Async(
+            Path.Combine(prepared, UpdateProtocol.ManifestFileName));
+        await File.WriteAllBytesAsync(Path.Combine(prepared, UpdateProtocol.DesktopExecutableName), [9]);
+        await Assert.ThrowsAsync<CryptographicException>(() => UpdateInstaller.PrepareStagingAsync(plan, (_, _) => true));
+        Assert.True(Directory.Exists(plan.InstallRoot));
+    }
+
     private async Task<UpdateApplyPlan> CreatePlanAsync(Action<ZipArchive> buildArchive)
     {
         var installRoot = Path.Combine(_root, "Prometheus");

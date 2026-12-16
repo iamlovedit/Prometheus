@@ -1,3 +1,4 @@
+using Newtonsoft.Json;
 using Prometheus.Core.Models;
 using Xunit;
 
@@ -51,6 +52,26 @@ namespace Prometheus.Modules.ModuleName.Tests.Services
                 GameModeResolver.Classify(snapshot));
             Assert.Equal(GameQueueIds.HextechAram,
                 GameModeResolver.ResolveQueueId(snapshot));
+        }
+
+        [Theory]
+        [InlineData("""{"gameData":{"queue":{"id":450}}}""", GameModeKind.Aram, 450)]
+        [InlineData("""{"gameData":{"queueId":0,"queue":{"id":3270}}}""", GameModeKind.HextechAram, 3270)]
+        [InlineData("""{"gameData":{"queue":{"id":9999,"gameMode":"KIWI"}}}""", GameModeKind.HextechAram, 9999)]
+        [InlineData("""{"gameData":{"queue":{"mapId":12}}}""", GameModeKind.Aram, 0)]
+        [InlineData("""{"map":{"gameMode":"ARAM"}}""", GameModeKind.Aram, 0)]
+        [InlineData("""{"map":{"id":12,"gameMode":"KIWI"}}""", GameModeKind.HextechAram, 0)]
+        [InlineData("""{"gameData":{"queue":{"id":420}},"map":{"id":11}}""", GameModeKind.RankedSoloDuo, 420)]
+        public void Classify_GameflowSession_RecognizesNestedQueueAndMap(
+            string json, GameModeKind expected, int expectedQueueId)
+        {
+            var snapshot = new LiveMatchSnapshot
+            {
+                GameflowSession = JsonConvert.DeserializeObject<GameflowSessionSnapshot>(json)
+            };
+
+            Assert.Equal(expected, GameModeResolver.Classify(snapshot));
+            Assert.Equal(expectedQueueId, GameModeResolver.ResolveQueueId(snapshot));
         }
 
         [Fact]

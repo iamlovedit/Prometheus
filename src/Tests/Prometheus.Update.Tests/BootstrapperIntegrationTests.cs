@@ -67,6 +67,35 @@ public sealed class BootstrapperIntegrationTests : IDisposable
             fixture.InstallRoot, UpdateProtocol.DesktopExecutableName)));
     }
 
+    [Theory]
+    [InlineData(0, "2.0.0")]
+    [InlineData(3010, "2.0.0")]
+    [InlineData(1603, "1.0.0")]
+    public async Task ApplyAsync_ForMsi_UsesInstallerTransactionAndRestartsApplication(int installerExit, string expectedVersion)
+    {
+        var fixture = await CreateFixtureAsync();
+        var plan = System.Text.Json.JsonSerializer.Deserialize(await File.ReadAllBytesAsync(fixture.PlanPath),
+            UpdateJsonContext.Default.UpdateApplyPlan)!;
+        plan.IsMsi = true;
+        UpdatePaths.WriteJsonAtomic(fixture.PlanPath, plan, UpdateJsonContext.Default.UpdateApplyPlan);
+        var launched = new List<string>();
+        var original = CreateHooks(launched, true);
+        var called = false;
+        var hooks = new BootstrapperTestHooks
+        {
+            ValidateDesktopVersion = (_, _) => true,
+            StartDesktop = original.StartDesktop,
+            RunInstaller = _ => { called = true; return Task.FromResult(installerExit); }
+        };
+        var result = await Bootstrapper.ApplyAsync(fixture.PlanPath, hooks);
+        Assert.True(called);
+        Assert.Equal(installerExit is 0 or 3010 ? 0 : 1, result);
+        Assert.Equal(new[] { expectedVersion }, launched);
+        Assert.False(Directory.Exists(fixture.InstallRoot + ".rollback"));
+        Assert.Equal(fixture.OldDesktop, await File.ReadAllBytesAsync(
+            Path.Combine(fixture.InstallRoot, UpdateProtocol.DesktopExecutableName)));
+    }
+
     private async Task<Fixture> CreateFixtureAsync()
     {
         var installRoot = Path.Combine(_root, "Prometheus");

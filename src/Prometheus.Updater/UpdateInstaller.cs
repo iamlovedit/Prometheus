@@ -14,19 +14,31 @@ internal static class UpdateInstaller
             plan.PackageSha256).ConfigureAwait(false);
 
         var installRoot = NormalizeInstallRoot(plan.InstallRoot);
-        var stagingRoot = installRoot + ".update-staging";
-        RecreateDirectory(stagingRoot);
+        var stagingRoot = plan.PreparedRoot is null
+            ? installRoot + ".update-staging-" + Guid.NewGuid().ToString("N")
+            : Path.GetFullPath(plan.PreparedRoot);
+        if (plan.PreparedRoot is not null && (!stagingRoot.StartsWith(installRoot + ".update-staging-",
+                StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(Path.GetDirectoryName(stagingRoot), Path.GetDirectoryName(installRoot),
+                StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("The prepared update must be a sibling of the installation.");
         try
         {
-            using var archive = ZipFile.OpenRead(plan.PackagePath);
-            var entries = GetSafeEntries(archive);
-            foreach (var (relativePath, entry) in entries)
+            if (plan.PreparedRoot is not null)
             {
-                var destination = UpdatePaths.ResolveUnderRoot(stagingRoot, relativePath);
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                await ExtractEntryAsync(entry, destination).ConfigureAwait(false);
+                UpdatePackages.EnsureNoReparsePoints(stagingRoot, UpdateProtocol.ManifestFileName);
+                var manifestPath = Path.Combine(stagingRoot, UpdateProtocol.ManifestFileName);
+                await UpdateSecurity.VerifyFileAsync(manifestPath, new FileInfo(manifestPath).Length,
+                    plan.PreparedManifestSha256!).ConfigureAwait(false);
+                var manifest = await UpdatePackages.ReadDirectoryManifestAsync(stagingRoot).ConfigureAwait(false);
+                if (manifest.Version != plan.TargetVersion) throw new InvalidDataException("Prepared version mismatch.");
+                await UpdatePackages.VerifyDirectoryAsync(stagingRoot, manifest).ConfigureAwait(false);
             }
-
+            else
+            {
+                await UpdatePackages.MaterializeFullAsync(plan.PackagePath, plan.TargetVersion,
+                    stagingRoot).ConfigureAwait(false);
+            }
             var desktopPath = Path.Combine(stagingRoot,
                 UpdateProtocol.DesktopExecutableName);
             if (!File.Exists(desktopPath))
@@ -73,42 +85,6 @@ internal static class UpdateInstaller
         }
     }
 
-    private static Dictionary<string, ZipArchiveEntry> GetSafeEntries(ZipArchive archive)
-    {
-        var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in archive.Entries)
-        {
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                continue;
-            }
-
-            var unixFileType = (entry.ExternalAttributes >> 16) & 0xF000;
-            var windowsAttributes = (FileAttributes)(entry.ExternalAttributes & 0xFFFF);
-            if (unixFileType == 0xA000
-                || windowsAttributes.HasFlag(FileAttributes.ReparsePoint))
-            {
-                throw new InvalidDataException(
-                    "Symbolic links are not allowed in update packages.");
-            }
-
-            var relative = UpdatePaths.NormalizeRelativePath(entry.FullName);
-            if (!entries.TryAdd(relative, entry))
-            {
-                throw new InvalidDataException($"Duplicate update entry: {relative}");
-            }
-        }
-
-        return entries;
-    }
-
-    private static async Task ExtractEntryAsync(ZipArchiveEntry entry, string destination)
-    {
-        await using var source = entry.Open();
-        await using var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write,
-            FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await source.CopyToAsync(target).ConfigureAwait(false);
-    }
 
     private static bool HasExpectedDesktopVersion(string desktopPath, string targetVersion)
     {
@@ -130,12 +106,4 @@ internal static class UpdateInstaller
         return installRoot;
     }
 
-    private static void RecreateDirectory(string path)
-    {
-        if (Directory.Exists(path))
-        {
-            Directory.Delete(path, true);
-        }
-        Directory.CreateDirectory(path);
-    }
 }

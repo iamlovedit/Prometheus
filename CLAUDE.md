@@ -227,9 +227,9 @@ Read `specs/lcu-champion-select-companion.md` before changes. The companion wind
 - Content: teammate stats from `IMatchService.Current.Roster.MyTeam`, automation status
 - Never use global topmost; never inject code into LCU process
 
-## Update System (Not Yet Complete)
+## Update System
 
-**WARNING**: Online updates within the application are not yet functional. Users must manually download MSI installers or portable ZIP from GitHub Releases to upgrade. Read `specs/automatic-updates.md` for the planned architecture when implementing update features.
+Online updates use file-level delta ZIPs with full ZIP fallback for portable installations. MSI installations download a full installer and use Windows Installer Major Upgrade. The external updater waits for application exit, revalidates staging, replaces portable files and rolls back on failed health. Read `specs/automatic-updates.md` before update changes and `doc/online-updates.md` for release operations. Older clients need one manual upgrade to the first supporting release.
 
 ## External Data Sources
 

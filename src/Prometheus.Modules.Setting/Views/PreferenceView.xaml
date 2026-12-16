@@ -1,4 +1,4 @@
-<UserControl
+﻿<UserControl
     x:Class="Prometheus.Modules.Setting.Views.PreferenceView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -479,14 +479,26 @@
                         Text="{Binding UpdateErrorMessage}"
                         TextTrimming="CharacterEllipsis"
                         ToolTip="{Binding UpdateErrorMessage}"
-                        Visibility="Collapsed" />
+                        Visibility="{Binding HasUpdateError, Converter={StaticResource Boolean2VisibilityConverter}}" />
+                    <StackPanel Visibility="{Binding HasUpdateDetails, Converter={StaticResource Boolean2VisibilityConverter}}">
+                        <TextBlock Margin="0,6,0,0" Text="{Binding TargetVersion, StringFormat=v{0}}" />
+                        <TextBlock Text="{Binding DownloadType}" />
+                    </StackPanel>
+                    <ProgressBar Margin="0,8,0,0" Height="6" Minimum="0" Maximum="1" Value="{Binding UpdateProgress}"
+                        Visibility="{Binding ShowUpdateProgress, Converter={StaticResource Boolean2VisibilityConverter}}" />
+                    <TextBlock Text="{Binding UpdateProgress, StringFormat={}{0:P0}}"
+                        Visibility="{Binding ShowUpdateProgress, Converter={StaticResource Boolean2VisibilityConverter}}" />
                 </StackPanel>
+                <StackPanel Grid.Column="4" VerticalAlignment="Center">
                 <Button
-                    Grid.Column="4"
                     VerticalAlignment="Center"
                     Command="{Binding CheckForUpdatesCommand}"
                     Content="{Binding UpdateActionText}"
                     Style="{DynamicResource ButtonPrimary}" />
+                <Button Margin="0,6,0,0" Command="{Binding CancelUpdateCommand}" Content="{DynamicResource Update.Settings.Cancel}"
+                    Visibility="{Binding CanCancelUpdate, Converter={StaticResource Boolean2VisibilityConverter}}" />
+                <Button Margin="0,6,0,0" Command="{Binding OpenReleasePageCommand}" Content="{DynamicResource Update.Settings.ManualDownload}" />
+                </StackPanel>
             </Grid>
         </Border>
 

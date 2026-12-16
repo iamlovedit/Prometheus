@@ -1,4 +1,4 @@
-<ResourceDictionary
+﻿<ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:sys="clr-namespace:System;assembly=mscorlib">
@@ -11,6 +11,13 @@
     <sys:String x:Key="Menu.Setting">设置</sys:String>
     <sys:String x:Key="Navigation.ClientRequired">启动并登录英雄联盟客户端后即可使用此页面。</sys:String>
     <sys:String x:Key="Update.Menu.Available">有更新</sys:String>
+    <sys:String x:Key="Update.Error.Browser">无法打开 GitHub，请检查默认浏览器设置。</sys:String>
+    <sys:String x:Key="Update.Error.RateLimited">GitHub 请求已达到频率限制，请稍后重试。</sys:String>
+    <sys:String x:Key="Update.Error.Network">无法连接 GitHub，请检查网络后重试。</sys:String>
+    <sys:String x:Key="Update.Error.InvalidPackage">更新数据或文件校验失败，请重试。</sys:String>
+    <sys:String x:Key="Update.Error.MissingUpdater">未找到更新程序，请安装最新完整版本。</sys:String>
+    <sys:String x:Key="Update.Error.Timeout">GitHub 请求超时，请重试。</sys:String>
+    <sys:String x:Key="Update.Error.Unknown">无法完成更新，请重试或从 GitHub 手动安装。</sys:String>
     <sys:String x:Key="Tray.ClientStatus">英雄联盟客户端：{0}</sys:String>
     <sys:String x:Key="Tray.GameflowStatus">游戏状态：{0}</sys:String>
     <sys:String x:Key="Tray.GameflowUnavailable">不可用</sys:String>
@@ -54,9 +61,9 @@
     <sys:String x:Key="Setting.Diagnostics.Logging.Description">开启后才会记录操作、诊断、WebSocket 和异常日志；默认关闭并立即生效</sys:String>
     <sys:String x:Key="Setting.AutoSave">所有更改都会自动保存</sys:String>
     <sys:String x:Key="Update.Settings.Title">软件更新</sys:String>
-    <sys:String x:Key="Update.Settings.Description">检查最新稳定版本，并前往 GitHub Release 页面下载</sys:String>
+    <sys:String x:Key="Update.Settings.Description">检查稳定版本，下载准备完成后重启更新</sys:String>
     <sys:String x:Key="Update.Settings.Check">检查更新</sys:String>
-    <sys:String x:Key="Update.Settings.Download">前往 GitHub 下载</sys:String>
+    <sys:String x:Key="Update.Settings.Download">下载更新</sys:String>
     <sys:String x:Key="Update.Status.Idle">尚未检查更新</sys:String>
     <sys:String x:Key="Update.Status.Checking">正在检查更新</sys:String>
     <sys:String x:Key="Update.Status.UpToDate">已是最新版本</sys:String>
@@ -639,4 +646,14 @@
     <sys:String x:Key="Match.BlueTeam">蓝色方</sys:String>
     <sys:String x:Key="Match.Winner">胜方</sys:String>
     <sys:String x:Key="Match.Loser">败方</sys:String>
+    <sys:String x:Key="Update.Settings.Restart">重启并更新</sys:String>
+    <sys:String x:Key="Update.Settings.Cancel">取消下载</sys:String>
+    <sys:String x:Key="Update.Settings.ManualDownload">前往 GitHub 手动下载</sys:String>
+    <sys:String x:Key="Update.Type.Incremental">增量更新</sys:String>
+    <sys:String x:Key="Update.Type.Full">全量更新</sys:String>
+    <sys:String x:Key="Update.Type.Installer">MSI 安装包更新</sys:String>
+    <sys:String x:Key="Update.Status.Cancelled">已取消下载</sys:String>
+    <sys:String x:Key="Update.Error.Check">检查更新失败，请重试。</sys:String>
+    <sys:String x:Key="Update.Error.Download">下载或准备更新失败，请重试。</sys:String>
+    <sys:String x:Key="Update.Error.Install">无法启动更新程序，请重试。</sys:String>
 </ResourceDictionary>

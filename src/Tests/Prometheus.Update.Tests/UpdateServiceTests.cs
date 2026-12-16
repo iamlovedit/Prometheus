@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -193,10 +194,16 @@ public sealed class UpdateServiceTests : IDisposable
         Assert.Equal(fixture.PackageBytes, await File.ReadAllBytesAsync(packagePath));
     }
 
-    [Fact]
-    public async Task DownloadAsync_WithMatchingPartialFile_UsesHttpRange()
+    [Theory]
+    [InlineData("range")]
+    [InlineData("ignored")]
+    [InlineData("invalid")]
+    [InlineData("changed-hash")]
+    [InlineData("rejected")]
+    public async Task DownloadAsync_WithPartialFile_ValidatesResumeIdentityAndResponse(string scenario)
     {
         var fixture = CreateFixture("2.0.0", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var packageRequests = 0;
         using var service = CreateService(request =>
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/releases/latest",
@@ -210,10 +217,24 @@ public sealed class UpdateServiceTests : IDisposable
                 return BytesResponse(fixture.ChecksumBytes);
             }
 
+            packageRequests++;
+            if (scenario == "changed-hash" || packageRequests > 1)
+            {
+                Assert.Null(request.Headers.Range);
+                return BytesResponse(fixture.PackageBytes);
+            }
             Assert.Equal(3, request.Headers.Range?.Ranges.Single().From);
+            if (scenario == "ignored")
+            {
+                return BytesResponse(fixture.PackageBytes);
+            }
+            if (scenario == "rejected")
+            {
+                return new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable);
+            }
             var remaining = fixture.PackageBytes[3..];
             var response = BytesResponse(remaining, HttpStatusCode.PartialContent);
-            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(3,
+            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(scenario == "invalid" ? 4 : 3,
                 fixture.PackageBytes.Length - 1, fixture.PackageBytes.Length);
             return response;
         });
@@ -222,18 +243,28 @@ public sealed class UpdateServiceTests : IDisposable
         Directory.CreateDirectory(updateRoot);
         var packagePath = Path.Combine(updateRoot, fixture.PackageName);
         await File.WriteAllBytesAsync(packagePath + ".part", fixture.PackageBytes[..3]);
-        UpdatePaths.WriteJsonAtomic(Path.Combine(updateRoot, "download.json"),
+        UpdatePaths.WriteJsonAtomic(packagePath + ".download.json",
             new UpdateDownloadMetadata
             {
                 Version = "2.0.0",
                 AssetName = fixture.PackageName,
-                AssetSize = fixture.PackageBytes.Length
+                AssetSize = fixture.PackageBytes.Length,
+                Sha256 = scenario == "changed-hash" ? new string('0', 64)
+                    : Convert.ToHexStringLower(SHA256.HashData(fixture.PackageBytes))
             }, UpdateJsonContext.Default.UpdateDownloadMetadata);
 
+        if (scenario == "invalid")
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => service.DownloadAsync());
+            Assert.False(File.Exists(packagePath));
+            Assert.Equal(UpdateState.Failed, service.State);
+            return;
+        }
         await service.DownloadAsync();
 
         Assert.Equal(fixture.PackageBytes, await File.ReadAllBytesAsync(packagePath));
         Assert.Equal(UpdateState.ReadyToInstall, service.State);
+        Assert.Equal(scenario == "rejected" ? 2 : 1, packageRequests);
     }
 
     [Fact]
@@ -367,12 +398,21 @@ public sealed class UpdateServiceTests : IDisposable
             CurrentVersion = currentVersion,
             LocalDataRoot = Path.Combine(_root, "local"),
             UpdaterPath = Path.Combine(installRoot, UpdateProtocol.UpdaterExecutableName)
-        }, client, startProcess);
+        }, client, startProcess, validateDesktopVersion: (_, _) => true);
     }
 
     private static Fixture CreateFixture(string version, byte[]? packageBytes = null)
     {
         packageBytes ??= [1, 2, 3];
+        using (var buffer = new MemoryStream())
+        {
+            using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, true))
+            {
+                using var entry = archive.CreateEntry(UpdateProtocol.DesktopExecutableName).Open();
+                entry.Write(packageBytes);
+            }
+            packageBytes = buffer.ToArray();
+        }
         var packageName = $"Prometheus-{version}-win-x64.zip";
         var hash = Convert.ToHexStringLower(SHA256.HashData(packageBytes));
         var checksumBytes = Encoding.ASCII.GetBytes($"{hash}  {packageName}");

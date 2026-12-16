@@ -385,8 +385,14 @@ namespace Prometheus.ViewModels
             }
         }
 
+        private int _startupUpdateCheckScheduled;
+
         private async Task CheckForUpdatesAfterStartupAsync()
         {
+            if (Interlocked.Exchange(ref _startupUpdateCheckScheduled, 1) != 0)
+            {
+                return;
+            }
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(15));

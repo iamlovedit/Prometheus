@@ -52,6 +52,32 @@ public static class UpdateValidation
         };
     }
 
+    public static GitHubReleaseSelection ValidatePackageAsset(GitHubRelease release, string owner,
+        string repository, string assetName)
+    {
+        ValidateRepositoryCoordinate(owner, nameof(owner));
+        ValidateRepositoryCoordinate(repository, nameof(repository));
+        if (release.Draft || release.Prerelease || !TryParseTag(release.TagName, out var version))
+            throw new InvalidDataException("Invalid stable Release.");
+        var package = ResolveSingleAsset(release.Assets, assetName);
+        var checksum = ResolveOptionalSingleAsset(release.Assets, assetName + ".sha256");
+        var digest = ParseGitHubAssetSha256(package.Digest);
+        if (package.Size <= 0 || checksum is null && digest is null
+            || checksum is not null && (checksum.Size <= 0 || checksum.Size > MaximumChecksumFileSize))
+            throw new InvalidDataException("Invalid package integrity metadata.");
+        ValidateReleaseAssetUrl(package.BrowserDownloadUrl, owner, repository, release.TagName, assetName);
+        if (checksum is not null)
+            ValidateReleaseAssetUrl(checksum.BrowserDownloadUrl, owner, repository, release.TagName, checksum.Name);
+        return new GitHubReleaseSelection
+        {
+            Version = version.ToString(),
+            Release = release,
+            Package = package,
+            Checksum = checksum,
+            PackageDigestSha256 = digest
+        };
+    }
+
     public static string ParseSha256File(string content, string expectedFileName)
     {
         ArgumentNullException.ThrowIfNull(content);
@@ -119,6 +145,9 @@ public static class UpdateValidation
         {
             throw new InvalidDataException("The update apply plan is invalid.");
         }
+        if ((plan.PreparedRoot is null) != (plan.PreparedManifestSha256 is null)
+            || plan.PreparedManifestSha256 is not null && !IsSha256(plan.PreparedManifestSha256))
+            throw new InvalidDataException("Invalid prepared update metadata.");
     }
 
     public static bool TryParseTag(string? tag, out UpdateVersion version)
@@ -191,6 +220,7 @@ public static class UpdateValidation
         if (uri is null || !uri.IsAbsoluteUri
             || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
+            || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo)
             || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)
             || !string.Equals(Uri.UnescapeDataString(uri.AbsolutePath), expectedPath,
                 StringComparison.OrdinalIgnoreCase))

@@ -11,6 +11,13 @@
     <sys:String x:Key="Menu.Setting">Setting</sys:String>
     <sys:String x:Key="Navigation.ClientRequired">Start and sign in to the League of Legends client to use this page.</sys:String>
     <sys:String x:Key="Update.Menu.Available">Update</sys:String>
+    <sys:String x:Key="Update.Error.Browser">Unable to open GitHub. Check the default browser settings.</sys:String>
+    <sys:String x:Key="Update.Error.RateLimited">GitHub's request limit was reached. Please try again later.</sys:String>
+    <sys:String x:Key="Update.Error.Network">Unable to connect to GitHub. Check your network and retry.</sys:String>
+    <sys:String x:Key="Update.Error.InvalidPackage">The update data or files failed validation. Please retry.</sys:String>
+    <sys:String x:Key="Update.Error.MissingUpdater">The updater is missing. Install the latest full release.</sys:String>
+    <sys:String x:Key="Update.Error.Timeout">The GitHub request timed out. Please retry.</sys:String>
+    <sys:String x:Key="Update.Error.Unknown">Unable to complete the update. Retry or install manually from GitHub.</sys:String>
     <sys:String x:Key="Tray.ClientStatus">League Client: {0}</sys:String>
     <sys:String x:Key="Tray.GameflowStatus">Game: {0}</sys:String>
     <sys:String x:Key="Tray.GameflowUnavailable">Unavailable</sys:String>
@@ -54,9 +61,9 @@
     <sys:String x:Key="Setting.Diagnostics.Logging.Description">Records operations, diagnostics, WebSocket events, and exceptions only when enabled; off by default and effective immediately</sys:String>
     <sys:String x:Key="Setting.AutoSave">All changes are saved automatically</sys:String>
     <sys:String x:Key="Update.Settings.Title">Software update</sys:String>
-    <sys:String x:Key="Update.Settings.Description">Check the latest stable version and download it from GitHub Releases</sys:String>
+    <sys:String x:Key="Update.Settings.Description">Check for a stable update, then download and restart when ready</sys:String>
     <sys:String x:Key="Update.Settings.Check">Check for updates</sys:String>
-    <sys:String x:Key="Update.Settings.Download">Download from GitHub</sys:String>
+    <sys:String x:Key="Update.Settings.Download">Download update</sys:String>
     <sys:String x:Key="Update.Status.Idle">Updates have not been checked</sys:String>
     <sys:String x:Key="Update.Status.Checking">Checking for updates</sys:String>
     <sys:String x:Key="Update.Status.UpToDate">Prometheus is up to date</sys:String>
@@ -641,4 +648,14 @@
 
     <sys:String x:Key="Match.Winner">Winner</sys:String>
     <sys:String x:Key="Match.Loser">Loser</sys:String>
+    <sys:String x:Key="Update.Settings.Restart">Restart and update</sys:String>
+    <sys:String x:Key="Update.Settings.Cancel">Cancel download</sys:String>
+    <sys:String x:Key="Update.Settings.ManualDownload">Manual download on GitHub</sys:String>
+    <sys:String x:Key="Update.Type.Incremental">Incremental update</sys:String>
+    <sys:String x:Key="Update.Type.Full">Full update</sys:String>
+    <sys:String x:Key="Update.Type.Installer">MSI installer update</sys:String>
+    <sys:String x:Key="Update.Status.Cancelled">Download cancelled</sys:String>
+    <sys:String x:Key="Update.Error.Check">Unable to check for updates. Try again.</sys:String>
+    <sys:String x:Key="Update.Error.Download">Unable to download or prepare the update. Try again.</sys:String>
+    <sys:String x:Key="Update.Error.Install">Unable to start the updater. Try again.</sys:String>
 </ResourceDictionary>

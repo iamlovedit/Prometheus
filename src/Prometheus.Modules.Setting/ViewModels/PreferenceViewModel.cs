@@ -24,6 +24,12 @@ namespace Prometheus.Modules.Setting.ViewModels
         private readonly IUpdateService _updateService;
         private readonly IApplicationPreferenceSettings _preferenceSettings;
 
+        private bool _operationBusy;
+        private bool _destroyed;
+        private bool _retryInstall;
+        private CancellationTokenSource? _downloadCancellation;
+        private string? _operationErrorKey;
+
         protected override string TitleResourceKey { get; set; } = "Setting.Personalization";
 
         public PreferenceViewModel(
@@ -58,6 +64,10 @@ namespace Prometheus.Modules.Setting.ViewModels
             RefreshUpdateState();
             CheckForUpdatesCommand = new DelegateCommand(CheckForUpdates,
                 () => !IsUpdateBusy);
+
+            CancelUpdateCommand = new DelegateCommand(() => _downloadCancellation?.Cancel(),
+                () => CanCancelUpdate);
+            OpenReleasePageCommand = new DelegateCommand(() => _updateService.OpenReleasePage());
 
             automationSettings.Changed += HandleAutomationChanged;
             matchService.SnapshotChanged += HandleSnapshotChanged;
@@ -177,6 +187,18 @@ namespace Prometheus.Modules.Setting.ViewModels
         public string ApplicationVersion { get; }
 
         public DelegateCommand CheckForUpdatesCommand { get; }
+        public DelegateCommand CancelUpdateCommand { get; }
+        public DelegateCommand OpenReleasePageCommand { get; }
+        public bool CanCancelUpdate => !_destroyed && _downloadCancellation is not null
+            && _updateService.State != UpdateState.Installing;
+        public bool HasUpdateError => !string.IsNullOrWhiteSpace(UpdateErrorMessage);
+        public bool HasUpdateDetails => _updateService.AvailableUpdate is not null;
+        public string TargetVersion => _updateService.AvailableUpdate?.Version ?? string.Empty;
+        public double UpdateProgress => Math.Clamp(_updateService.Progress, 0, 1);
+        public bool ShowUpdateProgress => _updateService.State is UpdateState.Downloading or UpdateState.Verifying;
+        public string DownloadType => ResourceService.FindResource<string>(
+            _updateService.AvailableUpdate?.IsMsi == true ? "Update.Type.Installer"
+            : _updateService.AvailableUpdate?.IsIncremental == true ? "Update.Type.Incremental" : "Update.Type.Full");
 
         private string _updateActionText = string.Empty;
         public string UpdateActionText
@@ -214,6 +236,8 @@ namespace Prometheus.Modules.Setting.ViewModels
 
         public override void Destroy()
         {
+            _destroyed = true;
+            _downloadCancellation?.Cancel();
             _automationSettings.Changed -= HandleAutomationChanged;
             _matchService.SnapshotChanged -= HandleSnapshotChanged;
             _logHistory.EntryLogged -= HandleLogChanged;
@@ -262,20 +286,103 @@ namespace Prometheus.Modules.Setting.ViewModels
 
         private async void CheckForUpdates()
         {
-            var update = _updateService.AvailableUpdate
-                ?? await _updateService.CheckAsync(true);
-            if (update is not null)
+            if (_destroyed || IsUpdateBusy)
             {
-                _updateService.OpenReleasePage();
+                return;
+            }
+
+            _operationBusy = true;
+            _operationErrorKey = null;
+            var install = _updateService.State == UpdateState.ReadyToInstall || _retryInstall;
+            var download = !install && _updateService.AvailableUpdate is not null;
+            _retryInstall = false;
+            if (download)
+            {
+                _downloadCancellation = new CancellationTokenSource();
+            }
+            RefreshUpdateState();
+            try
+            {
+                if (install)
+                {
+                    await _updateService.InstallAsync();
+                    if (!_destroyed && _updateService.State == UpdateState.Installing)
+                    {
+                        EventAggregator.GetEvent<ApplicationExitRequestedEvent>().Publish();
+                    }
+                    else
+                    {
+                        _retryInstall = true;
+                        _operationErrorKey = "Update.Error.Install";
+                    }
+                }
+                else if (download)
+                {
+                    await _updateService.DownloadAsync(_downloadCancellation!.Token);
+                }
+                else
+                {
+                    await _updateService.CheckAsync(true);
+                }
+            }
+            catch (OperationCanceledException) when (_downloadCancellation?.IsCancellationRequested == true)
+            {
+                _operationErrorKey = "Update.Status.Cancelled";
+            }
+            catch (Exception)
+            {
+                _retryInstall = install;
+                _operationErrorKey = !string.IsNullOrWhiteSpace(_updateService.ErrorMessage) ? null
+                    : install ? "Update.Error.Install" : download ? "Update.Error.Download" : "Update.Error.Check";
+            }
+            finally
+            {
+                _downloadCancellation?.Dispose();
+                _downloadCancellation = null;
+                _operationBusy = false;
+                if (!_destroyed)
+                {
+                    RefreshUpdateState();
+                }
+            }
+        }
+
+        private string? LocalizeUpdateError(string? error)
+        {
+            if (string.IsNullOrWhiteSpace(error) || !error.StartsWith("Update.Error.", StringComparison.Ordinal))
+            {
+                return error;
+            }
+            try
+            {
+                return ResourceService.FindResource<string>(error) ?? error;
+            }
+            catch (Exception)
+            {
+                return ResourceService.FindResource<string>("Update.Status.Failed");
             }
         }
 
         private void RefreshUpdateState()
         {
+            if (_destroyed)
+            {
+                return;
+            }
             var state = _updateService.State;
-            IsUpdateBusy = state is UpdateState.Checking
+            IsUpdateBusy = _operationBusy || state is UpdateState.Checking
                 or UpdateState.Downloading or UpdateState.Verifying or UpdateState.Installing;
-            UpdateErrorMessage = _updateService.ErrorMessage;
+            UpdateErrorMessage = _operationErrorKey is not null
+                ? ResourceService.FindResource<string>(_operationErrorKey)
+                : LocalizeUpdateError(_updateService.ErrorMessage);
+            RaisePropertyChanged(nameof(HasUpdateError));
+            RaisePropertyChanged(nameof(HasUpdateDetails));
+            RaisePropertyChanged(nameof(TargetVersion));
+            RaisePropertyChanged(nameof(DownloadType));
+            RaisePropertyChanged(nameof(UpdateProgress));
+            RaisePropertyChanged(nameof(ShowUpdateProgress));
+            RaisePropertyChanged(nameof(CanCancelUpdate));
+            CancelUpdateCommand?.RaiseCanExecuteChanged();
             var key = state switch
             {
                 UpdateState.Checking => "Update.Status.Checking",
@@ -290,9 +397,8 @@ namespace Prometheus.Modules.Setting.ViewModels
             };
             UpdateStatus = ResourceService.FindResource<string>(key);
             UpdateActionText = ResourceService.FindResource<string>(
-                _updateService.AvailableUpdate is null
-                    ? "Update.Settings.Check"
-                    : "Update.Settings.Download");
+                state == UpdateState.ReadyToInstall || _retryInstall ? "Update.Settings.Restart"
+                    : _updateService.AvailableUpdate is null ? "Update.Settings.Check" : "Update.Settings.Download");
         }
 
         private void RefreshConnectionStatus()
@@ -325,16 +431,16 @@ namespace Prometheus.Modules.Setting.ViewModels
             return assembly?.GetName().Version?.ToString(3) ?? "1.0.0";
         }
 
-        private static void Dispatch(Action action)
+        private void Dispatch(Action action)
         {
             var dispatcher = Application.Current?.Dispatcher;
             if (dispatcher is null || dispatcher.CheckAccess())
             {
-                action();
+                if (!_destroyed) action();
                 return;
             }
 
-            dispatcher.BeginInvoke(DispatcherPriority.Background, action);
+            dispatcher.BeginInvoke(DispatcherPriority.Background, () => { if (!_destroyed) action(); });
         }
     }
 }

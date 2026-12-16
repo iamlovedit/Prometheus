@@ -24,7 +24,7 @@ jobs:
       - name: Resolve version
         shell: pwsh
         run: |
-          $match = [regex]::Match($env:VERSION, '^v(?<version>\d+\.\d+\.\d+)$')
+          $match = [regex]::Match($env:VERSION, '^v(?<version>(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*))$')
           if (-not $match.Success) {
             throw "Release tag must use the form v1.2.3. Received: $env:VERSION"
           }
@@ -48,9 +48,12 @@ jobs:
         run: |
           dotnet restore src/Prometheus.slnx `
             -p:RELEASE_VERSION=$env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Solution restore failed.' }
           dotnet build src/Prometheus.slnx -c Release --no-restore `
             -p:RELEASE_VERSION=$env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Solution build failed.' }
           dotnet test src/Prometheus.slnx -c Release --no-build
+          if ($LASTEXITCODE -ne 0) { throw 'Solution tests failed.' }
 
       - name: Publish desktop
         shell: pwsh
@@ -84,21 +87,116 @@ jobs:
 
           $packageName = "Prometheus-$env:RELEASE_VERSION-win-x64.zip"
           $packagePath = Join-Path $outputDirectory $packageName
-          [IO.Compression.ZipFile]::CreateFromDirectory(
-            (Join-Path $env:GITHUB_WORKSPACE 'artifacts/desktop'),
-            $packagePath,
-            [IO.Compression.CompressionLevel]::Optimal,
-            $false)
-
-          $hash = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash
-          $checksumPath = "$packagePath.sha256"
-          $checksumContent = "$($hash.ToLowerInvariant())  $packageName"
-          Set-Content -LiteralPath $checksumPath -Value $checksumContent `
-            -Encoding ascii -NoNewline
-          Write-Host "Created $packageName"
-          Write-Host "SHA256: $hash"
+          dotnet run --project src/Prometheus.ReleaseTool -c Release --no-build -- `
+            full --source artifacts/desktop --version $env:RELEASE_VERSION --output $packagePath
+          if ($LASTEXITCODE -ne 0) { throw 'Full release packaging failed.' }
           "ZIP_PATH=$packagePath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "ZIP_CHECKSUM_PATH=$checksumPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP_CHECKSUM_PATH=$packagePath.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Create verified incremental package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $pages = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to enumerate previous releases.' }
+          $target = [version]$env:RELEASE_VERSION
+          $previous = @($pages | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object {
+            foreach ($release in $_) {
+              if ($release.draft -or $release.prerelease) { continue }
+              if ($release.tag_name -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { continue }
+              $parsed = $null
+              if (-not [version]::TryParse($release.tag_name.Substring(1), [ref]$parsed)) { continue }
+              if ($parsed -lt $target) {
+                [pscustomobject]@{ Version = $parsed; Release = $release }
+              }
+            }
+          } | Sort-Object Version -Descending | Select-Object -First 1)
+          if ($previous.Count -eq 0) {
+            Write-Host 'No lower stable release exists; publishing full only.'
+            exit 0
+          }
+          $baseVersion = $previous[0].Version.ToString(3)
+          $baseRelease = $previous[0].Release
+          $baseName = "Prometheus-$baseVersion-win-x64.zip"
+          $fullAssets = @($baseRelease.assets | Where-Object name -CEQ $baseName)
+          $hashAssets = @($baseRelease.assets | Where-Object name -CEQ "$baseName.sha256")
+          if ($fullAssets.Count -ne 1 -or $hashAssets.Count -ne 1) {
+            throw "Previous stable release $($baseRelease.tag_name) must contain one $baseName and its .sha256."
+          }
+          $baseDirectory = Join-Path $env:RUNNER_TEMP ('prometheus-base-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $baseDirectory | Out-Null
+          try {
+            gh release download $baseRelease.tag_name --repo $env:GITHUB_REPOSITORY `
+              --pattern $baseName --pattern "$baseName.sha256" --dir $baseDirectory
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to download previous full package and checksum.' }
+            $baseZip = Join-Path $baseDirectory $baseName
+            $checksumText = (Get-Content -LiteralPath "$baseZip.sha256" -Raw).Trim()
+            $checksumMatch = [regex]::Match($checksumText, '^([a-fA-F0-9]{64})(?:\s+\*?([^\r\n]+))?$')
+            if (-not $checksumMatch.Success -or
+                ($checksumMatch.Groups[2].Success -and $checksumMatch.Groups[2].Value -cne $baseName)) {
+              throw 'Previous full package checksum is malformed or names another asset.'
+            }
+            $actual = (Get-FileHash -LiteralPath $baseZip -Algorithm SHA256).Hash
+            if ($actual -ine $checksumMatch.Groups[1].Value -or
+                (Get-Item -LiteralPath $baseZip).Length -ne $fullAssets[0].size) {
+              throw 'Previous full package size or SHA-256 does not match release metadata.'
+            }
+            $digest = $fullAssets[0].digest
+            if ($digest -and ($digest -cnotmatch '^sha256:[a-fA-F0-9]{64}$' -or $digest.Substring(7) -ine $actual)) {
+              throw 'Previous full package GitHub digest does not match its checksum.'
+            }
+
+            $msiName = "Prometheus-$baseVersion-win-x64.msi"
+            $msiAssets = @($baseRelease.assets | Where-Object name -CEQ $msiName)
+            $msiHashAssets = @($baseRelease.assets | Where-Object name -CEQ "$msiName.sha256")
+            if ($msiAssets.Count -ne 1 -or $msiHashAssets.Count -gt 1) {
+              throw "Previous stable release $($baseRelease.tag_name) must contain one $msiName and at most one matching checksum."
+            }
+            $msiDigest = $msiAssets[0].digest
+            if ($msiDigest -and $msiDigest -cnotmatch '^sha256:[a-fA-F0-9]{64}$') {
+              throw 'Previous MSI GitHub digest is malformed.'
+            }
+            if ($msiHashAssets.Count -eq 0 -and -not $msiDigest) {
+              throw 'Previous MSI has no SHA-256 checksum or GitHub digest; upgrade testing cannot trust it.'
+            }
+            $downloadArguments = @('release', 'download', $baseRelease.tag_name, '--repo', $env:GITHUB_REPOSITORY,
+              '--pattern', $msiName, '--dir', $baseDirectory)
+            if ($msiHashAssets.Count -eq 1) { $downloadArguments += @('--pattern', "$msiName.sha256") }
+            gh @downloadArguments
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to download previous MSI and its available checksum.' }
+            $previousMsi = Join-Path $baseDirectory $msiName
+            $msiActual = (Get-FileHash -LiteralPath $previousMsi -Algorithm SHA256).Hash
+            if ((Get-Item -LiteralPath $previousMsi).Length -ne $msiAssets[0].size -or
+                ($msiDigest -and $msiDigest.Substring(7) -ine $msiActual)) {
+              throw 'Previous MSI size or GitHub digest verification failed.'
+            }
+            if ($msiHashAssets.Count -eq 1) {
+              $msiChecksum = [regex]::Match((Get-Content -LiteralPath "$previousMsi.sha256" -Raw).Trim(),
+                '^([a-fA-F0-9]{64})(?:\s+\*?([^\r\n]+))?$')
+              if (-not $msiChecksum.Success -or $msiChecksum.Groups[1].Value -ine $msiActual -or
+                  ($msiChecksum.Groups[2].Success -and $msiChecksum.Groups[2].Value -cne $msiName)) {
+                throw 'Previous MSI checksum is malformed, mismatched, or names another asset.'
+              }
+            }
+            # Keep the verified installer outside the delta step's temporary extraction directory.
+            $upgradeDirectory = Join-Path $env:RUNNER_TEMP ('prometheus-upgrade-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $upgradeDirectory | Out-Null
+            $savedMsi = Join-Path $upgradeDirectory $msiName
+            Copy-Item -LiteralPath $previousMsi -Destination $savedMsi
+            "PREVIOUS_MSI_PATH=$savedMsi" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "PREVIOUS_MSI_DIRECTORY=$upgradeDirectory" | Out-File -FilePath $env:GITHUB_ENV -Append
+            $deltaName = "Prometheus-$baseVersion-to-$env:RELEASE_VERSION-win-x64.delta.zip"
+            $deltaPath = Join-Path $env:GITHUB_WORKSPACE "release-output\$deltaName"
+            dotnet run --project src/Prometheus.ReleaseTool -c Release --no-build -- `
+              delta --base-zip $baseZip --base-version $baseVersion --source artifacts/desktop `
+              --version $env:RELEASE_VERSION --output $deltaPath --full-zip $env:ZIP_PATH
+            if ($LASTEXITCODE -ne 0) { throw 'Incremental package reconstruction verification failed.' }
+          }
+          finally {
+            # Only remove the unique directory created by this step.
+            Remove-Item -LiteralPath $baseDirectory -Recurse -Force
+          }
 
       - name: Build MSI installer
         shell: pwsh
@@ -107,9 +205,11 @@ jobs:
 
           dotnet clean src/Prometheus.Installer/Prometheus.Installer.wixproj -c Release `
             -p:BuildProjectReferences=false
+          if ($LASTEXITCODE -ne 0) { throw 'Installer clean failed.' }
 
           dotnet restore src/Prometheus.Installer/Prometheus.Installer.wixproj `
             -p:RELEASE_VERSION=$env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Installer restore failed.' }
 
           dotnet build src/Prometheus.Installer/Prometheus.Installer.wixproj -c Release `
             --no-restore `
@@ -117,6 +217,7 @@ jobs:
             -p:UseExistingPrometheusPublish=true `
             -p:BuildProjectReferences=false `
             -p:PrometheusPublishDir="$env:GITHUB_WORKSPACE\artifacts\desktop"
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 
           $installerName = "Prometheus-$env:RELEASE_VERSION-win-x64.msi"
           $installerOutputRoot = Join-Path $env:GITHUB_WORKSPACE `
@@ -144,9 +245,12 @@ jobs:
           Copy-Item -LiteralPath $builtInstaller -Destination $installerPath
 
           $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
+          Set-Content -LiteralPath "$installerPath.sha256" `
+            -Value "$($hash.ToLowerInvariant())  $installerName" -Encoding ascii -NoNewline
           Write-Host "Created $installerName"
           Write-Host "SHA256: $hash"
           "MSI_PATH=$installerPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MSI_CHECKSUM_PATH=$installerPath.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Test MSI installer
         shell: pwsh
@@ -156,31 +260,70 @@ jobs:
           & src/Prometheus.Installer/Test-Msi.ps1 -MsiPath $env:MSI_PATH `
             -DesktopShortcut 1 -StartWithWindows 1 -VerifyRunningApplicationClosure
 
+      - name: Test MSI Major Upgrade
+        if: env.PREVIOUS_MSI_PATH != ''
+        shell: pwsh
+        run: |
+          & src/Prometheus.Installer/Test-MsiUpgrade.ps1 `
+            -PreviousMsiPath $env:PREVIOUS_MSI_PATH -UpgradeMsiPath $env:MSI_PATH
+
+      - name: Clean previous MSI test artifact
+        if: always() && env.PREVIOUS_MSI_DIRECTORY != ''
+        shell: pwsh
+        run: |
+          $directory = [IO.Path]::GetFullPath($env:PREVIOUS_MSI_DIRECTORY)
+          $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:RUNNER_TEMP)) + [IO.Path]::DirectorySeparatorChar
+          if (-not $directory.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+              [IO.Path]::GetFileName($directory) -notmatch '^prometheus-upgrade-[a-f0-9]{32}$') {
+            throw 'Refusing to clean an unexpected previous MSI directory.'
+          }
+          Remove-Item -LiteralPath $directory -Recurse -Force
+
       - name: Create or update GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $nativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-          $PSNativeCommandUseErrorActionPreference = $false
-          gh release view $env:VERSION --repo $env:GITHUB_REPOSITORY *> $null
-          $releaseExists = $LASTEXITCODE -eq 0
-          $PSNativeCommandUseErrorActionPreference = $nativeErrorPreference
+          # Enumerate successfully before deciding absence; network/API failures are never treated as a missing release.
+          $releasePages = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to determine whether the target release exists.' }
+          $existingReleases = @($releasePages | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object {
+            foreach ($release in $_) { if ($release.tag_name -ceq $env:VERSION) { $release } }
+          })
+          if ($existingReleases.Count -gt 1) { throw 'Duplicate target releases were returned.' }
+          $releaseExists = $existingReleases.Count -eq 1
+
+          $assets = @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'release-output') -File |
+            Where-Object { $_.Name -match '\.(zip|msi)(\.sha256)?$' } | ForEach-Object FullName)
+          foreach ($required in @($env:ZIP_PATH, $env:ZIP_CHECKSUM_PATH, $env:MSI_PATH, $env:MSI_CHECKSUM_PATH)) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing required asset: $required" }
+          }
 
           if ($releaseExists) {
-            gh release upload $env:VERSION $env:ZIP_PATH $env:ZIP_CHECKSUM_PATH $env:MSI_PATH `
+            gh release upload $env:VERSION @assets `
               --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) {
               throw "Unable to upload assets for GitHub Release $env:VERSION."
             }
 
+            # Reruns can choose another baseline or suppress a now-larger delta. Remove obsolete deltas only after upload succeeds.
+            $localNames = @($assets | ForEach-Object { [IO.Path]::GetFileName($_) })
+            $targetPattern = [regex]::Escape($env:RELEASE_VERSION)
+            foreach ($asset in $existingReleases[0].assets) {
+              if ($asset.name -cmatch "^Prometheus-(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-to-$targetPattern-win-x64\.delta\.zip(\.sha256)?$" -and
+                  $asset.name -cnotin $localNames) {
+                gh release delete-asset $env:VERSION $asset.name --repo $env:GITHUB_REPOSITORY --yes
+                if ($LASTEXITCODE -ne 0) { throw "Unable to remove obsolete delta asset $($asset.name)." }
+              }
+            }
+
             gh release edit $env:VERSION `
               --repo $env:GITHUB_REPOSITORY `
               --title "Prometheus $env:RELEASE_VERSION" `
-              --notes-file $env:RELEASE_NOTES_PATH
+              --notes-file $env:RELEASE_NOTES_PATH --draft=false --prerelease=false
           }
           else {
-            gh release create $env:VERSION $env:ZIP_PATH $env:ZIP_CHECKSUM_PATH $env:MSI_PATH `
+            gh release create $env:VERSION @assets `
               --repo $env:GITHUB_REPOSITORY `
               --verify-tag `
               --title "Prometheus $env:RELEASE_VERSION" `
@@ -190,3 +333,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Unable to publish GitHub Release $env:VERSION."
           }
+          gh release edit $env:VERSION --repo $env:GITHUB_REPOSITORY --draft=false --prerelease=false
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to enforce stable published release status.' }

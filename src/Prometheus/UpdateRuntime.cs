@@ -3,6 +3,7 @@
 using Prometheus.Services.Interfaces.Updates;
 using Prometheus.Update;
 using System.Reflection;
+using Microsoft.Win32;
 
 namespace Prometheus;
 
@@ -27,8 +28,19 @@ internal static class UpdateRuntime
             GitHubApiBaseUrl = "https://api.github.com",
             InstallRoot = installRoot,
             CurrentVersion = version,
-            UpdaterPath = Path.Combine(installRoot, UpdateProtocol.UpdaterExecutableName)
+            UpdaterPath = Path.Combine(installRoot, UpdateProtocol.UpdaterExecutableName),
+            IsMsiInstall = IsMsiInstallation(installRoot)
         };
+    }
+
+    private static bool IsMsiInstallation(string installRoot)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Prometheus\Installer");
+        if (key?.GetValue("InstallFolder") is not string registeredRoot
+            || key.GetValue("Installed") is not int installed || installed != 1)
+            return false;
+        return string.Equals(Path.GetFullPath(registeredRoot).TrimEnd('\\', '/'),
+            installRoot.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
     }
 
     public static void MarkHealthReady()

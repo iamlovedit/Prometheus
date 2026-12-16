@@ -14,6 +14,8 @@ namespace Prometheus.Core.Models
 
         public string GameMode { get; set; } = string.Empty;
 
+        public int MapId { get; set; }
+
         public string QueueAvailability { get; set; } = string.Empty;
 
         public bool IsEnabled { get; set; }

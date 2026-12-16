@@ -43,7 +43,7 @@ namespace Prometheus.Modules.ModuleName.Tests.ViewModels
         }
 
         [Fact]
-        public void SettingsAction_WhenUpdateIsKnown_OpensGitHubWithoutCheckingAgain()
+        public void SettingsAction_WhenUpdateIsKnown_DownloadsWithoutCheckingAgain()
         {
             var updateService = new Mock<IUpdateService>();
             updateService.SetupGet(service => service.State).Returns(UpdateState.Available);
@@ -57,7 +57,7 @@ namespace Prometheus.Modules.ModuleName.Tests.ViewModels
             {
                 preferenceViewModel.CheckForUpdatesCommand.Execute();
 
-                updateService.Verify(service => service.OpenReleasePage(), Times.Once);
+                updateService.Verify(service => service.DownloadAsync(It.IsAny<CancellationToken>()), Times.Once);
                 updateService.Verify(service => service.CheckAsync(
                     It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
             }
@@ -68,7 +68,7 @@ namespace Prometheus.Modules.ModuleName.Tests.ViewModels
         }
 
         [Fact]
-        public void SettingsAction_WhenCheckFindsUpdate_OpensGitHubReleasePage()
+        public void SettingsAction_WhenCheckFindsUpdate_DoesNotDownloadOrOpenBrowser()
         {
             var updateService = new Mock<IUpdateService>();
             updateService.SetupGet(service => service.State).Returns(UpdateState.Idle);
@@ -84,12 +84,93 @@ namespace Prometheus.Modules.ModuleName.Tests.ViewModels
 
                 updateService.Verify(service => service.CheckAsync(true,
                     It.IsAny<CancellationToken>()), Times.Once);
-                updateService.Verify(service => service.OpenReleasePage(), Times.Once);
+                updateService.Verify(service => service.OpenReleasePage(), Times.Never);
+                updateService.Verify(service => service.DownloadAsync(It.IsAny<CancellationToken>()), Times.Never);
             }
             finally
             {
                 preferenceViewModel.Destroy();
             }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void SettingsRestart_RequestsExitOnlyAfterUpdaterStarts(bool starts)
+        {
+            var state = UpdateState.ReadyToInstall;
+            var service = new Mock<IUpdateService>();
+            service.SetupGet(value => value.State).Returns(() => state);
+            service.Setup(value => value.InstallAsync(It.IsAny<CancellationToken>()))
+                .Callback(() => state = starts ? UpdateState.Installing : UpdateState.Failed)
+                .Returns(Task.CompletedTask);
+            var events = new EventAggregator();
+            var exits = 0;
+            events.GetEvent<ApplicationExitRequestedEvent>().Subscribe(() => exits++);
+            var model = CreatePreferenceViewModel(service.Object, events);
+            model.CheckForUpdatesCommand.Execute();
+            Assert.Equal(starts ? 1 : 0, exits);
+            if (!starts)
+            {
+                Assert.Equal("Update.Settings.Restart", model.UpdateActionText);
+                model.CheckForUpdatesCommand.Execute();
+                Assert.Equal(0, exits);
+            }
+            model.Destroy();
+        }
+
+        [Fact]
+        public async Task SettingsDownload_CanCancelBeforeServiceReportsDownloading()
+        {
+            var service = new Mock<IUpdateService>();
+            service.SetupGet(value => value.State).Returns(UpdateState.Available);
+            service.SetupGet(value => value.AvailableUpdate).Returns(new AvailableUpdate());
+            var completed = new TaskCompletionSource();
+            service.Setup(value => value.DownloadAsync(It.IsAny<CancellationToken>()))
+                .Returns(async (CancellationToken token) =>
+                {
+                    try { await Task.Delay(Timeout.Infinite, token); }
+                    finally { completed.SetResult(); }
+                });
+            var model = CreatePreferenceViewModel(service.Object);
+            model.CheckForUpdatesCommand.Execute();
+            Assert.True(model.IsUpdateBusy);
+            Assert.False(model.CheckForUpdatesCommand.CanExecute());
+            Assert.True(model.CanCancelUpdate);
+            model.CancelUpdateCommand.Execute();
+            await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            model.Destroy();
+        }
+
+        [Fact]
+        public void SettingsCheck_WhenServiceThrows_ShowsLocalizedError()
+        {
+            var service = new Mock<IUpdateService>();
+            service.Setup(value => value.CheckAsync(true, It.IsAny<CancellationToken>()))
+                .Throws(new InvalidOperationException("private implementation detail"));
+            var model = CreatePreferenceViewModel(service.Object);
+            model.CheckForUpdatesCommand.Execute();
+            Assert.Equal("Update.Error.Check", model.UpdateErrorMessage);
+            Assert.True(model.HasUpdateError);
+            Assert.False(model.IsUpdateBusy);
+            model.Destroy();
+        }
+
+        [Fact]
+        public void SettingsDownload_WhenServiceReportsSpecificError_PreservesLocalizedMessage()
+        {
+            var service = new Mock<IUpdateService>();
+            service.SetupGet(value => value.State).Returns(UpdateState.Available);
+            service.SetupGet(value => value.AvailableUpdate).Returns(new AvailableUpdate());
+            service.SetupGet(value => value.ErrorMessage).Returns("Update.Error.Timeout");
+            service.Setup(value => value.DownloadAsync(It.IsAny<CancellationToken>()))
+                .Throws(new TaskCanceledException("timeout"));
+            var model = CreatePreferenceViewModel(service.Object);
+            model.CheckForUpdatesCommand.Execute();
+            Assert.Equal("Update.Error.Timeout", model.UpdateErrorMessage);
+            Assert.True(model.HasUpdateError);
+            Assert.False(model.IsUpdateBusy);
+            model.Destroy();
         }
 
         [Fact]
@@ -122,7 +203,7 @@ namespace Prometheus.Modules.ModuleName.Tests.ViewModels
         }
 
         private static PreferenceViewModel CreatePreferenceViewModel(
-            IUpdateService updateService)
+            IUpdateService updateService, IEventAggregator events = null)
         {
             var matchService = new Mock<IMatchService>();
             matchService.SetupGet(service => service.Current)
@@ -137,7 +218,7 @@ namespace Prometheus.Modules.ModuleName.Tests.ViewModels
             preferenceSettings.SetupGet(settings => settings.ThemeIndex).Returns(0);
 
             return new PreferenceViewModel(
-                new EventAggregator(),
+                events ?? new EventAggregator(),
                 CreateResourceService().Object,
                 new Mock<IGameAutomationSettings>().Object,
                 matchService.Object,

@@ -249,6 +249,8 @@ namespace Prometheus.Core.Models
     {
         public long GameId { get; set; }
 
+        public GameQueue Queue { get; set; }
+
         public string GameMode { get; set; } = string.Empty;
 
         public string GameType { get; set; } = string.Empty;
@@ -276,6 +278,8 @@ namespace Prometheus.Core.Models
     public class GameflowMap
     {
         public int Id { get; set; }
+
+        public string GameMode { get; set; } = string.Empty;
 
         public string Name { get; set; } = string.Empty;
     }

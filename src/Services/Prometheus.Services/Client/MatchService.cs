@@ -50,7 +50,13 @@ namespace Prometheus.Services.Client
             [TimeSpan.Zero, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)];
 
         private static readonly TimeSpan[] AramBenchSwapRetryDelays =
-            [TimeSpan.Zero, TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(900)];
+        [
+            TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(300),
+            TimeSpan.FromMilliseconds(900),
+            TimeSpan.FromMilliseconds(1500),
+            TimeSpan.FromMilliseconds(2500)
+        ];
 
         private static readonly TimeSpan[] AramBenchReadinessRefreshDelays =
         [
@@ -105,9 +111,7 @@ namespace Prometheus.Services.Client
         private long _phaseInstance;
         private long _lastAutoAcceptInstance = -1;
         private long _lastAutoReconnectInstance = -1;
-        private string _lastAramBenchSwapState = string.Empty;
-        private string _aramBenchSwapFailedState = string.Empty;
-        private bool _aramBenchSwapFailureRetryConsumed;
+        private AramBenchSwapWork _aramBenchSwap;
         private string _lastChampionSelectAutomationState = string.Empty;
         private string _initializedConnection = string.Empty;
         private CancellationTokenSource _rosterCts;
@@ -208,7 +212,7 @@ namespace Prometheus.Services.Client
                 _phaseVersion++;
                 _phaseInstance++;
                 _initializedConnection = string.Empty;
-                _lastAramBenchSwapState = string.Empty;
+                _aramBenchSwap = null;
                 _lastChampionSelectAutomationState = string.Empty;
                 AttachSubscriptions();
                 AutomationSettings.PropertyChanged += HandleAutomationSettingsChanged;
@@ -402,9 +406,7 @@ namespace Prometheus.Services.Client
                     _reconnectAutomationCts = null;
                     _aramBenchSwapAutomationCts = null;
                     _championSelectAutomationCts = null;
-                    _lastAramBenchSwapState = string.Empty;
-                    _aramBenchSwapFailedState = string.Empty;
-                    _aramBenchSwapFailureRetryConsumed = false;
+                    _aramBenchSwap = null;
                     _lastChampionSelectAutomationState = string.Empty;
                     _phaseVersion++;
                     _initializedConnection = string.Empty;
@@ -639,9 +641,7 @@ namespace Prometheus.Services.Client
                 _phaseVersion++;
                 _phaseInstance++;
                 _initializedConnection = string.Empty;
-                _lastAramBenchSwapState = string.Empty;
-                _aramBenchSwapFailedState = string.Empty;
-                _aramBenchSwapFailureRetryConsumed = false;
+                _aramBenchSwap = null;
             }
 
             phaseCts?.Cancel();
@@ -766,7 +766,7 @@ namespace Prometheus.Services.Client
                 return snapshot;
             });
             ScheduleRosterRefresh();
-            TriggerAutomation(GetCurrentPhaseContext());
+            TriggerAutomation(GetCurrentPhaseContext(), championSelectUpdated: true);
         }
 
         private async Task RefreshForPhaseAsync(PhaseContext context, string phaseError,
@@ -786,6 +786,7 @@ namespace Prometheus.Services.Client
                     return;
                 }
 
+                var beforeRefresh = GetCurrentSnapshot();
                 var sessionTask = FetchAsync("gameflow-session",
                     () => _gameService.GetGameflowSessionSnapshotAsync(token), token);
                 var lobbyTask = FetchAsync("lobby",
@@ -853,18 +854,22 @@ namespace Prometheus.Services.Client
 
                 PublishSnapshot(snapshot =>
                 {
+                    // Each websocket update replaces one resource. Keep newer queue and
+                    // bench data if a slower request held up this batch of HTTP results.
                     var next = CopySnapshot(snapshot);
-                    if (!session.Failed)
+                    if (!session.Failed &&
+                        ReferenceEquals(snapshot.GameflowSession, beforeRefresh.GameflowSession))
                     {
                         next.GameflowSession = session.Value;
                     }
 
-                    if (!lobby.Failed)
+                    if (!lobby.Failed && ReferenceEquals(snapshot.Lobby, beforeRefresh.Lobby))
                     {
                         next.Lobby = lobby.Value;
                     }
 
-                    if (!matchmaking.Failed)
+                    if (!matchmaking.Failed &&
+                        ReferenceEquals(snapshot.Matchmaking, beforeRefresh.Matchmaking))
                     {
                         next.Matchmaking = matchmaking.Value;
                     }
@@ -874,7 +879,8 @@ namespace Prometheus.Services.Client
                         next.ReadyCheck = readyCheck.Value;
                     }
 
-                    if (!championSelect.Failed)
+                    if (!championSelect.Failed &&
+                        ReferenceEquals(snapshot.ChampionSelect, beforeRefresh.ChampionSelect))
                     {
                         next.ChampionSelect = championSelect.Value;
                     }

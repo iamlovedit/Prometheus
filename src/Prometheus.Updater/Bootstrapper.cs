@@ -19,7 +19,13 @@ internal static class Bootstrapper
             UpdateJsonContext.Default.UpdateApplyPlan)
             ?? throw new InvalidDataException("The update plan is empty.");
         UpdateValidation.ValidateApplyPlan(plan);
+        // A filesystem lock survives await thread switches and remains outside the renamed directories.
+        var lockPath = Path.GetFullPath(plan.InstallRoot).TrimEnd(Path.DirectorySeparatorChar) + ".update-lock";
+        using var installationLock = new FileStream(lockPath, FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None);
         await WaitForParentExitAsync(plan.ParentProcessId).ConfigureAwait(false);
+
+        if (plan.IsMsi) return await ApplyMsiAsync(plan, hooks).ConfigureAwait(false);
 
         var installRoot = Path.GetFullPath(plan.InstallRoot).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -95,6 +101,51 @@ internal static class Bootstrapper
                 UpdateInstaller.TryDeleteDirectory(stagingRoot);
             }
         }
+    }
+
+    private static async Task<int> ApplyMsiAsync(UpdateApplyPlan plan, BootstrapperTestHooks? hooks)
+    {
+        try
+        {
+            await UpdateSecurity.VerifyFileAsync(plan.PackagePath, plan.PackageSize, plan.PackageSha256)
+                .ConfigureAwait(false);
+            var exitCode = hooks?.RunInstaller is not null
+                ? await hooks.RunInstaller(plan).ConfigureAwait(false)
+                : await RunMsiAsync(plan).ConfigureAwait(false);
+            if (exitCode is not (0 or 3010)) throw new InvalidOperationException($"Windows Installer returned {exitCode}.");
+            var executable = Path.Combine(plan.InstallRoot, UpdateProtocol.DesktopExecutableName);
+            var valid = hooks?.ValidateDesktopVersion?.Invoke(executable, plan.TargetVersion)
+                ?? string.Equals(FileVersionInfo.GetVersionInfo(executable).ProductVersion?.Split('+')[0],
+                    plan.TargetVersion, StringComparison.Ordinal);
+            if (!valid) throw new InvalidDataException("The installed MSI version does not match the Release.");
+            using var desktop = StartDesktop(plan.InstallRoot, plan.TargetVersion, null, hooks);
+            BootstrapperLog.Write($"MSI upgraded Prometheus to {plan.TargetVersion}.");
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            // Windows Installer owns transaction rollback; never rename its installed files.
+            BootstrapperLog.Write($"MSI upgrade failed: {exception}");
+            using var desktop = StartDesktop(plan.InstallRoot, plan.CurrentVersion, null, hooks);
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunMsiAsync(UpdateApplyPlan plan)
+    {
+        var logRoot = Path.Combine(UpdatePaths.GetLocalDataRoot(), "Logs");
+        Directory.CreateDirectory(logRoot);
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var argument in new[] { "/i", plan.PackagePath, "/passive", "/norestart", "/l*v",
+                     Path.Combine(logRoot, $"msi-update-{plan.TargetVersion}.log") })
+            info.ArgumentList.Add(argument);
+        using var installer = Process.Start(info) ?? throw new InvalidOperationException("Unable to start Windows Installer.");
+        await installer.WaitForExitAsync().ConfigureAwait(false);
+        return installer.ExitCode;
     }
 
     private static void RecoverInterruptedSwap(string installRoot, string backupRoot)
@@ -182,7 +233,8 @@ internal static class Bootstrapper
         try
         {
             using var process = Process.GetProcessById(processId);
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (ArgumentException)
         {

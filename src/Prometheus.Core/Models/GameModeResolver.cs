@@ -48,24 +48,33 @@ namespace Prometheus.Core.Models
             }
 
             var gameData = snapshot.GameflowSession?.GameData;
+            var queue = gameData?.Queue;
+            var map = snapshot.GameflowSession?.Map;
             var lobby = snapshot.Lobby?.GameConfig;
             var matchmakingQueueId = snapshot.Matchmaking?.Queue?.Id ?? 0;
 
             // A concrete Hextech ARAM signal from any live endpoint wins over
             // transitional or stale ordinary ARAM data from another endpoint.
             if (IsHextechAram(gameData?.QueueId ?? 0, gameData?.GameMode) ||
+                IsHextechAram(queue?.Id ?? 0, queue?.GameMode) ||
+                IsHextechAram(0, map?.GameMode) ||
                 IsHextechAram(lobby?.QueueId ?? 0, lobby?.GameMode) ||
                 IsHextechAramQueue(matchmakingQueueId))
             {
                 return GameModeKind.HextechAram;
             }
 
-            if ((gameData?.QueueId ?? 0) > 0)
+            // LCU can return gameData.queue and map without any flat gameData fields.
+            var gameflowQueueId = ResolveGameflowQueueId(gameData);
+            var gameMode = !string.IsNullOrWhiteSpace(gameData?.GameMode)
+                ? gameData.GameMode
+                : !string.IsNullOrWhiteSpace(queue?.GameMode) ? queue.GameMode : map?.GameMode;
+            var mapId = gameData?.MapId > 0
+                ? gameData.MapId
+                : queue?.MapId > 0 ? queue.MapId : map?.Id ?? 0;
+            if (gameflowQueueId > 0)
             {
-                return Classify(
-                    gameData.QueueId,
-                    gameData.GameMode,
-                    gameData.MapId);
+                return Classify(gameflowQueueId, gameMode, mapId);
             }
 
             if ((lobby?.QueueId ?? 0) > 0)
@@ -83,10 +92,7 @@ namespace Prometheus.Core.Models
 
             // Only consult source metadata without a queue ID after all later
             // sources have also failed to provide a concrete queue.
-            var gameflowKind = Classify(
-                0,
-                gameData?.GameMode,
-                gameData?.MapId ?? 0);
+            var gameflowKind = Classify(0, gameMode, mapId);
             return gameflowKind != GameModeKind.Unknown
                 ? gameflowKind
                 : Classify(0, lobby?.GameMode, lobby?.MapId ?? 0);
@@ -94,7 +100,7 @@ namespace Prometheus.Core.Models
 
         public static int ResolveQueueId(LiveMatchSnapshot snapshot)
         {
-            var gameflowQueueId = snapshot?.GameflowSession?.GameData?.QueueId ?? 0;
+            var gameflowQueueId = ResolveGameflowQueueId(snapshot?.GameflowSession?.GameData);
             var lobbyQueueId = snapshot?.Lobby?.GameConfig?.QueueId ?? 0;
             var matchmakingQueueId = snapshot?.Matchmaking?.Queue?.Id ?? 0;
 
@@ -119,6 +125,13 @@ namespace Prometheus.Core.Models
             }
 
             return lobbyQueueId > 0 ? lobbyQueueId : matchmakingQueueId;
+        }
+
+        private static int ResolveGameflowQueueId(GameflowGameData gameData)
+        {
+            var flatId = gameData?.QueueId ?? 0;
+            var nestedId = gameData?.Queue?.Id ?? 0;
+            return flatId > 0 && !IsHextechAramQueue(nestedId) ? flatId : nestedId;
         }
 
         public static bool IsHextechAram(

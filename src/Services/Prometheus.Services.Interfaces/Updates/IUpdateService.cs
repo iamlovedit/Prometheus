@@ -24,6 +24,8 @@ public sealed class AvailableUpdate
     public string ReleaseNotes { get; init; } = string.Empty;
     public long DownloadSize { get; init; }
     public Uri ReleasePageUrl { get; init; } = null!;
+    public bool IsIncremental { get; init; }
+    public bool IsMsi { get; init; }
 }
 
 public sealed class UpdateStateChangedEventArgs : EventArgs
@@ -49,6 +51,7 @@ public sealed class UpdateServiceOptions
     public string CurrentVersion { get; init; } = string.Empty;
     public string LocalDataRoot { get; init; } = string.Empty;
     public string UpdaterPath { get; init; } = string.Empty;
+    public bool IsMsiInstall { get; init; }
 }
 
 public interface IUpdateService

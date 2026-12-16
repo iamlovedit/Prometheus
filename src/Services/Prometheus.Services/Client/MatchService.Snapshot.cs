@@ -26,6 +26,11 @@ namespace Prometheus.Services.Client
             {
                 var next = CopySnapshot(snapshot);
                 next = update(next);
+                if (next is null)
+                {
+                    return null;
+                }
+
                 next.Error = string.Empty;
                 next.Errors = Array.Empty<string>();
                 next.DataQuality = _leagueClient.Connected

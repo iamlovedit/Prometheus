@@ -12,19 +12,25 @@ using Serilog;
 
 namespace Prometheus.Services.Updates;
 
-public sealed class UpdateService : IUpdateService, IDisposable
+public sealed partial class UpdateService : IUpdateService, IDisposable
 {
     private readonly UpdateServiceOptions _options;
     private readonly HttpClient _httpClient;
     private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly string _localDataRoot;
     private readonly Action<ProcessStartInfo> _startProcess;
+    private readonly Func<string, string, bool> _validateDesktopVersion;
 
     private GitHubRelease? _cachedRelease;
     private EntityTagHeaderValue? _releaseEtag;
     private GitHubReleaseSelection? _selection;
     private string? _packagePath;
     private string? _packageSha256;
+    private GitHubReleaseSelection? _fullSelection;
+    private bool _isDelta;
+    private string? _preparedRoot;
+    private string? _preparedManifestSha256;
+    private bool _downloadReady;
 
     public UpdateService(UpdateServiceOptions options)
         : this(options, new HttpClient
@@ -35,7 +41,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
     }
 
     internal UpdateService(UpdateServiceOptions options, HttpClient httpClient,
-        Action<ProcessStartInfo>? startProcess = null)
+        Action<ProcessStartInfo>? startProcess = null, Func<string, string, bool>? validateDesktopVersion = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
@@ -48,6 +54,9 @@ public sealed class UpdateService : IUpdateService, IDisposable
             _ = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("Unable to start the Prometheus updater.");
         });
+        _validateDesktopVersion = validateDesktopVersion ?? ((path, version) =>
+            string.Equals(FileVersionInfo.GetVersionInfo(path).ProductVersion?.Split('+')[0],
+                version, StringComparison.Ordinal));
         UpdateVersion.Parse(options.CurrentVersion);
     }
 
@@ -68,6 +77,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
 
         try
         {
+            if (!manual && (_downloadReady || State == UpdateState.Installing)) return AvailableUpdate;
             SetState(UpdateState.Checking, 0, null);
             if (string.IsNullOrWhiteSpace(_options.GitHubOwner)
                 || string.IsNullOrWhiteSpace(_options.GitHubRepository))
@@ -89,6 +99,9 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 .CompareTo(UpdateVersion.Parse(_options.CurrentVersion)) <= 0)
             {
                 _selection = null;
+                _fullSelection = null;
+                _downloadReady = false;
+                CleanupPreparedRoot();
                 _packagePath = null;
                 _packageSha256 = null;
                 AvailableUpdate = null;
@@ -96,23 +109,17 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 return null;
             }
 
-            _selection = selection;
+            CleanupPreparedRoot();
+            _downloadReady = false;
+            _fullSelection = selection;
+            _selection = SelectDownload(selection);
             _packagePath = null;
             _packageSha256 = null;
-            AvailableUpdate = new AvailableUpdate
-            {
-                Version = selection.Version,
-                IsMandatory = false,
-                ReleaseNotes = selection.Release.Body ?? string.Empty,
-                DownloadSize = selection.Package.Size,
-                ReleasePageUrl = new Uri(
-                    $"https://github.com/{_options.GitHubOwner}/"
-                    + $"{_options.GitHubRepository}/releases/tag/{selection.Release.TagName}")
-            };
+            RefreshAvailableUpdate();
             SetState(UpdateState.Available, 0, null);
             return AvailableUpdate;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             SetState(AvailableUpdate is null ? UpdateState.Idle : UpdateState.Available,
                 0, null);
@@ -156,12 +163,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
         catch (Exception exception)
         {
             Log.Warning(exception, "Unable to open the Prometheus GitHub Release page");
-            var isChinese = string.Equals(
-                CultureInfo.CurrentUICulture.TwoLetterISOLanguageName,
-                "zh", StringComparison.OrdinalIgnoreCase);
-            SetState(UpdateState.Failed, 0, isChinese
-                ? "无法打开 GitHub Release 页面，请检查系统浏览器设置。"
-                : "Unable to open the GitHub Release page. Check the default browser settings.");
+            SetState(UpdateState.Failed, 0, "Update.Error.Browser");
             return false;
         }
     }
@@ -176,59 +178,34 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 throw new InvalidOperationException("No update is available to download.");
             }
 
-            SetState(UpdateState.Downloading, 0, null);
-            var updateRoot = Path.Combine(_localDataRoot, "Updates", _selection.Version);
-            Directory.CreateDirectory(updateRoot);
-            _packageSha256 = await ResolvePackageSha256Async(_selection, cancellationToken)
-                .ConfigureAwait(false);
-
-            _packagePath = Path.Combine(updateRoot, _selection.Package.Name);
-            var metadataPath = Path.Combine(updateRoot, "download.json");
-            PreparePartialDownload(metadataPath, _packagePath, _selection);
-            if (File.Exists(_packagePath))
-            {
-                try
-                {
-                    SetState(UpdateState.Verifying, 1, null);
-                    await UpdateSecurity.VerifyFileAsync(_packagePath,
-                        _selection.Package.Size, _packageSha256, cancellationToken)
-                        .ConfigureAwait(false);
-                    File.Delete(metadataPath);
-                    SetState(UpdateState.ReadyToInstall, 1, null);
-                    return;
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    Log.Warning(exception, "Discarding an invalid cached GitHub update package");
-                    File.Delete(_packagePath);
-                }
-            }
-
-            SetState(UpdateState.Downloading, 0, null);
-            await DownloadPackageAsync(_selection.Package.BrowserDownloadUrl, _packagePath,
-                _selection.Package.Size, cancellationToken).ConfigureAwait(false);
-            SetState(UpdateState.Verifying, 1, null);
+            CleanupPreparedRoot();
+            _downloadReady = false;
             try
             {
-                await UpdateSecurity.VerifyFileAsync(_packagePath, _selection.Package.Size,
-                    _packageSha256, cancellationToken).ConfigureAwait(false);
+                await DownloadAndPrepareAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch (Exception exception) when (_isDelta && !cancellationToken.IsCancellationRequested)
             {
-                File.Delete(_packagePath);
-                throw;
+                Log.Warning(exception, "Incremental update unavailable; falling back to full ZIP");
+                CleanupPreparedRoot();
+                _selection = _fullSelection ?? throw new InvalidOperationException("Missing full package.");
+                _isDelta = false;
+                RefreshAvailableUpdate();
+                await DownloadAndPrepareAsync(cancellationToken).ConfigureAwait(false);
             }
-            File.Delete(metadataPath);
+            _downloadReady = true;
             SetState(UpdateState.ReadyToInstall, 1, null);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            CleanupPreparedRoot();
             SetState(UpdateState.Available, 0, null);
             throw;
         }
         catch (Exception exception)
         {
             Log.Warning(exception, "Unable to download Prometheus update from GitHub");
+            CleanupPreparedRoot();
             SetState(UpdateState.Failed, Progress, DescribeFailure(exception));
             throw;
         }
@@ -243,13 +220,15 @@ public sealed class UpdateService : IUpdateService, IDisposable
         await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (State != UpdateState.ReadyToInstall || _selection is null
+            if (!_downloadReady || _selection is null
                 || _packagePath is null || _packageSha256 is null)
             {
                 throw new InvalidOperationException("The update is not ready to install.");
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (!_options.IsMsiInstall && (_preparedRoot is null || _preparedManifestSha256 is null))
+                throw new InvalidOperationException("The update staging directory is missing.");
             var updaterPath = string.IsNullOrWhiteSpace(_options.UpdaterPath)
                 ? Path.Combine(_options.InstallRoot, UpdateProtocol.UpdaterExecutableName)
                 : Path.GetFullPath(_options.UpdaterPath);
@@ -275,7 +254,10 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 HealthToken = Guid.NewGuid().ToString("D"),
                 PackagePath = _packagePath,
                 PackageSize = _selection.Package.Size,
-                PackageSha256 = _packageSha256
+                PackageSha256 = _packageSha256,
+                PreparedRoot = _preparedRoot,
+                PreparedManifestSha256 = _preparedManifestSha256,
+                IsMsi = _options.IsMsiInstall
             };
             UpdateValidation.ValidateApplyPlan(plan);
             var planPath = Path.Combine(hostRoot, $"apply-{Guid.NewGuid():N}.json");
@@ -290,6 +272,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
             startInfo.ArgumentList.Add("--plan");
             startInfo.ArgumentList.Add(planPath);
             _startProcess(startInfo);
+            _downloadReady = false;
             SetState(UpdateState.Installing, 1, null);
         }
         catch (Exception exception)
@@ -313,6 +296,8 @@ public sealed class UpdateService : IUpdateService, IDisposable
     private async Task<GitHubRelease> RequestLatestReleaseAsync(
         CancellationToken cancellationToken)
     {
+        using var timeout = CreateRequestTimeout(cancellationToken, TimeSpan.FromSeconds(30));
+        cancellationToken = timeout.Token;
         var baseUri = new Uri(_options.GitHubApiBaseUrl.TrimEnd('/') + "/",
             UriKind.Absolute);
         if (!string.Equals(baseUri.Scheme, Uri.UriSchemeHttps,
@@ -362,6 +347,8 @@ public sealed class UpdateService : IUpdateService, IDisposable
     private async Task<string> DownloadChecksumAsync(GitHubReleaseAsset asset,
         CancellationToken cancellationToken)
     {
+        using var timeout = CreateRequestTimeout(cancellationToken, TimeSpan.FromSeconds(30));
+        cancellationToken = timeout.Token;
         using var response = await _httpClient.GetAsync(asset.BrowserDownloadUrl,
             HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -447,7 +434,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
     }
 
     private static void PreparePartialDownload(string metadataPath, string packagePath,
-        GitHubReleaseSelection selection)
+        GitHubReleaseSelection selection, string sha256)
     {
         var partialPath = packagePath + ".part";
         var matches = false;
@@ -463,7 +450,8 @@ public sealed class UpdateService : IUpdateService, IDisposable
                         StringComparison.Ordinal)
                     && string.Equals(metadata.AssetName, selection.Package.Name,
                         StringComparison.Ordinal)
-                    && metadata.AssetSize == selection.Package.Size;
+                    && metadata.AssetSize == selection.Package.Size
+                    && string.Equals(metadata.Sha256, sha256, StringComparison.OrdinalIgnoreCase);
             }
             catch (JsonException)
             {
@@ -479,13 +467,16 @@ public sealed class UpdateService : IUpdateService, IDisposable
         {
             Version = selection.Version,
             AssetName = selection.Package.Name,
-            AssetSize = selection.Package.Size
+            AssetSize = selection.Package.Size,
+            Sha256 = sha256
         }, UpdateJsonContext.Default.UpdateDownloadMetadata);
     }
 
     private async Task DownloadPackageAsync(Uri url, string destination, long expectedSize,
         CancellationToken cancellationToken)
     {
+        using var timeout = CreateRequestTimeout(cancellationToken, TimeSpan.FromMinutes(30));
+        cancellationToken = timeout.Token;
         var partialPath = destination + ".part";
         var existingLength = File.Exists(partialPath) ? new FileInfo(partialPath).Length : 0;
         if (existingLength > expectedSize)
@@ -575,26 +566,34 @@ public sealed class UpdateService : IUpdateService, IDisposable
         throw new InvalidOperationException("Unable to resume the GitHub update download.");
     }
 
+    private CancellationTokenSource CreateRequestTimeout(CancellationToken cancellationToken, TimeSpan duration)
+    {
+        if (_httpClient.Timeout != Timeout.InfiniteTimeSpan && _httpClient.Timeout < duration)
+        {
+            duration = _httpClient.Timeout;
+        }
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(duration);
+        return timeout;
+    }
+
     private static string DescribeFailure(Exception exception)
     {
-        var isChinese = string.Equals(CultureInfo.CurrentUICulture.TwoLetterISOLanguageName,
-            "zh", StringComparison.OrdinalIgnoreCase);
         return exception switch
         {
-            HttpRequestException { StatusCode: HttpStatusCode.Forbidden
-                or HttpStatusCode.TooManyRequests } =>
-                isChinese ? "GitHub 请求已达到频率限制，请稍后重试。"
-                    : "The GitHub API rate limit was reached. Please try again later.",
-            HttpRequestException => isChinese
-                ? "无法连接 GitHub，请检查网络连接后重试。"
-                : "Unable to connect to GitHub. Check the network connection and try again.",
+            HttpRequestException
+            {
+                StatusCode: HttpStatusCode.Forbidden
+                or HttpStatusCode.TooManyRequests
+            } =>
+                "Update.Error.RateLimited",
+            HttpRequestException => "Update.Error.Network",
             JsonException or InvalidDataException =>
-                isChinese ? "GitHub Release 数据或更新文件无效，无法继续更新。"
-                    : "The GitHub Release data or update file is invalid.",
-            FileNotFoundException => isChinese
-                ? "未找到更新程序，请重新安装最新版本后再试。"
-                : "The updater was not found. Reinstall the latest version and try again.",
-            _ => exception.Message
+                "Update.Error.InvalidPackage",
+            System.Security.Cryptography.CryptographicException => "Update.Error.InvalidPackage",
+            FileNotFoundException => "Update.Error.MissingUpdater",
+            OperationCanceledException => "Update.Error.Timeout",
+            _ => "Update.Error.Unknown"
         };
     }
 

@@ -1,14 +1,254 @@
+using System.ComponentModel;
+using System.Threading.Channels;
 using Moq;
 using Prometheus.Core.Models;
+using Prometheus.Services;
 using Prometheus.Services.Client;
 using Prometheus.Services.Interfaces;
 using Prometheus.Services.Interfaces.Client;
+using Serilog;
 using Xunit;
 
 namespace Prometheus.Modules.ModuleName.Tests.Services
 {
+    [Collection(GlobalSerilogCollection.CollectionName)]
     public class MatchServiceAramSwapTests
     {
+        [Theory]
+        [InlineData("ARAM", 450, true)]
+        [InlineData("ARAM", 450, false)]
+        [InlineData("KIWI", 3270, false)]
+        public async Task AramBenchSwap_WhenAcceptedRequestHasNoEffect_RecoversWithOrWithoutToggle(
+            string mode, int queue, bool toggle)
+        {
+            var bench = CreateChampionSelect(99, [55]);
+            var context = CreateContext(CreateGameflowSession(mode, queue, 12), bench, [55]);
+            var secondRequest = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var requests = 0;
+            context.GameService.Setup(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    if (Interlocked.Increment(ref requests) == 2)
+                    {
+                        secondRequest.TrySetResult();
+                    }
+
+                    return Task.CompletedTask;
+                });
+
+            try
+            {
+                await context.Service.StartAsync();
+                context.Publish("/lol-champ-select/v1/session", bench);
+                Assert.Equal(1, Volatile.Read(ref requests));
+                if (toggle)
+                {
+                    context.SetAutoSwap(false);
+                    context.SetAutoSwap(true);
+                }
+
+                await secondRequest.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                context.Publish("/lol-champ-select/v1/session", CreateChampionSelect(55, [99]));
+                Assert.Equal(55, context.Service.Current.ChampionSelect.MyTeam[0].ChampionId);
+                Assert.Equal(2, Volatile.Read(ref requests));
+            }
+            finally
+            {
+                await context.Service.StopAsync();
+            }
+        }
+
+        [Theory]
+        [InlineData(450, "ARAM", GameModeKind.Aram)]
+        [InlineData(2400, "ARAM", GameModeKind.HextechAram)]
+        [InlineData(3270, "KIWI", GameModeKind.HextechAram)]
+        public async Task AramBenchSwap_WhenOnlyNestedGameflowQueueArrives_SwapsBenchTarget(
+            int queueId, string gameMode, GameModeKind expectedMode)
+        {
+            var context = CreateContext(
+                CreateGameflowSession("", 0, 0),
+                CreateChampionSelect(99, [133, 55]),
+                [55, 133, 421]);
+
+            await context.Service.StartAsync();
+            context.Publish("/lol-gameflow/v1/session", new
+            {
+                phase = "ChampSelect",
+                gameData = new { queue = new { id = queueId, gameMode, mapId = 12 } }
+            });
+
+            var snapshot = context.Service.Current;
+            Assert.Equal(expectedMode, GameModeResolver.Classify(snapshot));
+            Assert.Equal(queueId, GameModeResolver.ResolveQueueId(snapshot));
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(
+                    55, It.IsAny<CancellationToken>()), Times.Once);
+
+            await context.Service.StopAsync();
+        }
+
+        [Fact]
+        public async Task AramBenchSwap_WhenQueueIsInitiallyMissing_RechecksModeBeforeSwapping()
+        {
+            var context = CreateContext(null, CreateChampionSelect(99, [55]), [55]);
+            var delayedSession = new TaskCompletionSource<GameflowSessionSnapshot>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            context.GameService.SetupSequence(service =>
+                    service.GetGameflowSessionSnapshotAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync((GameflowSessionSnapshot)null)
+                .Returns(delayedSession.Task);
+
+            await context.Service.StartAsync();
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(
+                    It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+            delayedSession.SetResult(CreateGameflowSession("KIWI", 3270, 12));
+
+            Assert.Equal(55, await context.SwapRequested.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            context.GameService.Verify(service =>
+                service.GetGameflowSessionSnapshotAsync(It.IsAny<CancellationToken>()),
+                Times.Exactly(2));
+            await context.Service.StopAsync();
+        }
+
+        [Fact]
+        public async Task AramBenchSwap_WhenBenchArrivesBeforeHttpIsReady_SwapsAfterInitialization()
+        {
+            var session = CreateGameflowSession("ARAM", 450, 12);
+            var bench = CreateChampionSelect(99, [55]);
+            var context = CreateContext(session, bench, [55]);
+            context.LeagueClient.Setup(client => client.StartAsync(It.IsAny<CancellationToken>()))
+                .Callback(() =>
+                {
+                    context.Publish("/lol-gameflow/v1/session", session);
+                    context.Publish("/lol-champ-select/v1/session", bench);
+                })
+                .ReturnsAsync(true);
+
+            await context.Service.StartAsync();
+
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()), Times.Once);
+            await context.Service.StopAsync();
+        }
+
+        [Fact]
+        public async Task AramBenchSwap_WhenOlderHttpRefreshFinishes_PreservesNewerBenchAndMode()
+        {
+            var context = CreateContext(
+                CreateGameflowSession("", 0, 0),
+                CreateChampionSelect(99, []),
+                [55]);
+            var delayedBench = new TaskCompletionSource<ChampionSelectSnapshot>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            context.GameService.Setup(service =>
+                    service.GetChampionSelectSnapshotAsync(It.IsAny<CancellationToken>()))
+                .Returns(delayedBench.Task);
+
+            var start = context.Service.StartAsync();
+            context.Publish("/lol-gameflow/v1/session", CreateGameflowSession("ARAM", 450, 12));
+            context.Publish("/lol-champ-select/v1/session", CreateChampionSelect(99, [55]));
+            delayedBench.SetResult(CreateChampionSelect(99, []));
+            await start;
+
+            var snapshot = context.Service.Current;
+            Assert.True(GameModeResolver.IsAram(snapshot));
+            Assert.Equal(55, Assert.Single(snapshot.ChampionSelect.BenchChampions).ChampionId);
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(
+                    55, It.IsAny<CancellationToken>()), Times.Once);
+
+            await context.Service.StopAsync();
+        }
+
+        [Fact]
+        public async Task AramBenchSwap_WhenOtherBenchSlotsChange_DoesNotRestartPendingSwap()
+        {
+            var context = CreateContext(
+                CreateGameflowSession("KIWI", 3270, 12),
+                CreateChampionSelect(99, [55, 22]),
+                [55]);
+            var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationToken requestToken = default;
+            context.GameService.Setup(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()))
+                .Returns((int _, CancellationToken token) =>
+                {
+                    requestToken = token;
+                    return pending.Task.WaitAsync(token);
+                });
+
+            await context.Service.StartAsync();
+            context.Publish("/lol-champ-select/v1/session", CreateChampionSelect(99, [103, 55]));
+            context.Publish("/lol-lobby/v2/lobby", new { gameConfig = new { queueId = 2400 } });
+
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()), Times.Once);
+            Assert.False(requestToken.IsCancellationRequested);
+            pending.SetResult();
+            await context.Service.StopAsync();
+        }
+
+        [Fact]
+        public async Task AramBenchSwap_WhenFailedTargetDisappears_UsesNextPreferenceFromFreshBench()
+        {
+            var original = CreateChampionSelect(99, [55, 133]);
+            var context = CreateContext(
+                CreateGameflowSession("KIWI", 3270, 12), original, [55, 133]);
+            context.GameService.SetupSequence(service =>
+                    service.GetChampionSelectSnapshotAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(original)
+                .ReturnsAsync(CreateChampionSelect(99, [133]));
+            context.GameService.Setup(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new HttpRequestException());
+
+            await context.Service.StartAsync();
+            var fallback = await context.SwapRequested.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.Equal(133, fallback);
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()), Times.Once);
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(133, It.IsAny<CancellationToken>()), Times.Once);
+            await context.Service.StopAsync();
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AramBenchSwap_WhenPhaseEndsOrPreferredChampionAcquired_CancelsRetry(
+            bool endPhase)
+        {
+            var context = CreateContext(
+                CreateGameflowSession("ARAM", 450, 12),
+                CreateChampionSelect(99, [55]),
+                [55, 133]);
+            CancellationToken swapToken = default;
+            context.GameService.Setup(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()))
+                .Callback<int, CancellationToken>((_, token) => swapToken = token)
+                .ThrowsAsync(new HttpRequestException());
+
+            await context.Service.StartAsync();
+            if (endPhase)
+            {
+                context.Publish("/lol-gameflow/v1/gameflow-phase", "GameStart");
+            }
+            else
+            {
+                context.Publish("/lol-champ-select/v1/session", CreateChampionSelect(133, [55]));
+            }
+
+            Assert.True(swapToken.IsCancellationRequested);
+            context.GameService.Verify(service =>
+                service.SwapAramBenchChampionAsync(
+                    It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+            await context.Service.StopAsync();
+        }
+
         [Fact]
         public async Task AramBenchSwap_UsesPreferredListOrderInsteadOfBenchOrder()
         {
@@ -219,51 +459,110 @@ namespace Prometheus.Modules.ModuleName.Tests.Services
         }
 
         [Fact]
-        public async Task AramBenchSwap_AfterRetriesFail_AllowsSameBenchStateToRetryLater()
+        public async Task AramBenchSwap_WhenWebsocketConfirmsBeforeResponse_StopsAfterOneRequest()
         {
-            var championSelect = CreateChampionSelect(99, [22]);
+            using var results = new SwapResults();
             var context = CreateContext(
-                CreateGameflowSession("ARAM", GameQueueIds.Aram, 12),
-                championSelect,
-                [22]);
-            var attempts = 0;
-            var retriesExhausted = new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            var retried = new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously);
+                CreateGameflowSession("KIWI", 3270, 12), CreateChampionSelect(99, [55]), [55]);
+            var response = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             context.GameService.Setup(service =>
-                    service.SwapAramBenchChampionAsync(
-                        22, It.IsAny<CancellationToken>()))
-                .Callback(() =>
-                {
-                    var attempt = Interlocked.Increment(ref attempts);
-                    if (attempt == 3)
-                    {
-                        retriesExhausted.TrySetResult();
-                    }
-                    else if (attempt == 4)
-                    {
-                        retried.TrySetResult();
-                    }
-                })
-                .ThrowsAsync(new HttpRequestException("LCU temporarily unavailable"));
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()))
+                .Returns((int _, CancellationToken token) => response.Task.WaitAsync(token));
 
-            await context.Service.StartAsync();
-            await retriesExhausted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            await Task.Delay(100);
-
-            var handler = context.Subscriptions["/lol-champ-select/v1/session"];
-            handler(new OnWebsocketEventArgs
+            try
             {
-                Data = championSelect,
-                EventType = "Update",
-                Uri = "/lol-champ-select/v1/session"
-            });
+                await context.Service.StartAsync();
+                context.Publish("/lol-champ-select/v1/session", CreateChampionSelect(55, [99]));
+                response.SetResult();
+                var entry = await results.NextAsync();
+                Assert.Equal("Succeeded", entry.Outcome);
+                Assert.Equal("1", entry.GetPropertyValue("AttemptCount"));
+                context.GameService.Verify(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()), Times.Once);
+                context.GameService.Verify(service =>
+                    service.GetChampionSelectSnapshotAsync(It.IsAny<CancellationToken>()), Times.Once);
+            }
+            finally
+            {
+                await context.Service.StopAsync();
+            }
+        }
 
-            await retried.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.True(Volatile.Read(ref attempts) >= 4);
+        [Fact]
+        public async Task AramBenchSwap_WhenTargetRemainsAfterRetries_AllowsOneMoreBenchEvent()
+        {
+            using var results = new SwapResults();
+            var bench = CreateChampionSelect(99, [55]);
+            var context = CreateContext(CreateGameflowSession("ARAM", 450, 12), bench, [55]);
 
-            await context.Service.StopAsync();
+            try
+            {
+                await context.Service.StartAsync();
+                var initial = await results.NextAsync();
+                Assert.Equal("Failed", initial.Outcome);
+                Assert.Equal("5", initial.GetPropertyValue("AttemptCount"));
+
+                context.Publish("/lol-lobby/v2/lobby", new { gameConfig = new { queueId = 450 } });
+                context.GameService.Verify(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()),
+                    Times.Exactly(5));
+                context.Publish("/lol-champ-select/v1/session", bench);
+                context.Publish("/lol-champ-select/v1/session", bench);
+                var recovery = await results.NextAsync();
+                Assert.Equal("Failed", recovery.Outcome);
+                Assert.Equal("1", recovery.GetPropertyValue("AttemptCount"));
+
+                context.Publish("/lol-champ-select/v1/session", bench);
+                context.GameService.Verify(service =>
+                    service.SwapAramBenchChampionAsync(55, It.IsAny<CancellationToken>()),
+                    Times.Exactly(6));
+            }
+            finally
+            {
+                await context.Service.StopAsync();
+            }
+        }
+
+        [Fact]
+        public async Task AramBenchSwap_WhenBenchRecoversWithoutEvents_RetriesAndLogsOneResult()
+        {
+            using var results = new SwapResults();
+            var bench = CreateChampionSelect(99, [22]);
+            var context = CreateContext(
+                CreateGameflowSession("ARAM", GameQueueIds.Aram, 12), bench, [22]);
+            context.GameService.Setup(service =>
+                    service.GetChampionSelectSnapshotAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => bench);
+            context.GameService.SetupSequence(service =>
+                    service.SwapAramBenchChampionAsync(22, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new HttpRequestException())
+                .ThrowsAsync(new HttpRequestException())
+                .ThrowsAsync(new HttpRequestException())
+                .Returns(() =>
+                {
+                    bench = CreateChampionSelect(22, [99]);
+                    return Task.CompletedTask;
+                });
+
+            try
+            {
+                await context.Service.StartAsync();
+                var entry = await results.NextAsync();
+
+                Assert.Equal(22, context.Service.Current.ChampionSelect.MyTeam[0].ChampionId);
+                Assert.Equal("Automation", entry.Origin);
+                Assert.Equal("Succeeded", entry.Outcome);
+                Assert.Equal("22", entry.GetPropertyValue("ChampionId"));
+                Assert.Equal("4", entry.GetPropertyValue("AttemptCount"));
+                Assert.Single(results.Entries);
+                context.GameService.Verify(service =>
+                    service.SwapAramBenchChampionAsync(
+                        22, It.IsAny<CancellationToken>()), Times.Exactly(4));
+            }
+            finally
+            {
+                await context.Service.StopAsync();
+            }
         }
 
         private static TestContext CreateContext(
@@ -331,8 +630,8 @@ namespace Prometheus.Modules.ModuleName.Tests.Services
                 settings.AutoAcceptReadyCheck).Returns(false);
             context.AutomationSettings.SetupGet(settings =>
                 settings.AutoReconnect).Returns(false);
-            context.AutomationSettings.SetupGet(settings =>
-                settings.AutoSwapAramBench).Returns(true);
+            context.AutomationSettings.SetupProperty(settings =>
+                settings.AutoSwapAramBench, true);
             context.AutomationSettings.SetupGet(settings =>
                 settings.PreferredAramChampionIds).Returns(preferredChampionIds);
 
@@ -388,6 +687,39 @@ namespace Prometheus.Modules.ModuleName.Tests.Services
             };
         }
 
+        private sealed class SwapResults : IDisposable
+        {
+            private readonly ILogger _previous = Log.Logger;
+            private readonly Serilog.Core.Logger _logger;
+            private readonly LogHistoryService _history = new(20);
+            private readonly Channel<LogEntry> _entries = Channel.CreateUnbounded<LogEntry>();
+
+            public SwapResults()
+            {
+                _history.EntryLogged += (_, args) =>
+                {
+                    if (args.Entry.EventName == "champ_select.bench.swap")
+                    {
+                        _entries.Writer.TryWrite(args.Entry);
+                    }
+                };
+                _logger = new LoggerConfiguration().WriteTo.Sink(_history.Sink).CreateLogger();
+                Log.Logger = _logger;
+            }
+
+            public IEnumerable<LogEntry> Entries =>
+                _history.GetSnapshot().Where(entry => entry.EventName == "champ_select.bench.swap");
+
+            public Task<LogEntry> NextAsync() =>
+                _entries.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+            public void Dispose()
+            {
+                Log.Logger = _previous;
+                _logger.Dispose();
+            }
+        }
+
         private sealed class TestContext
         {
             public Mock<ILeagueClient> LeagueClient { get; } = new();
@@ -403,6 +735,23 @@ namespace Prometheus.Modules.ModuleName.Tests.Services
             public Mock<IGameAutomationSettings> AutomationSettings { get; } = new();
 
             public Dictionary<string, Action<OnWebsocketEventArgs>> Subscriptions { get; } = [];
+
+            public void SetAutoSwap(bool enabled)
+            {
+                AutomationSettings.Object.AutoSwapAramBench = enabled;
+                AutomationSettings.Raise(settings => settings.PropertyChanged += null,
+                    new PropertyChangedEventArgs(nameof(IGameAutomationSettings.AutoSwapAramBench)));
+            }
+
+            public void Publish(string uri, object data)
+            {
+                Subscriptions[uri](new OnWebsocketEventArgs
+                {
+                    Data = data,
+                    EventType = "Update",
+                    Uri = uri
+                });
+            }
 
             public TaskCompletionSource<int> SwapRequested { get; } = new(
                 TaskCreationOptions.RunContinuationsAsynchronously);

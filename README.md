@@ -25,9 +25,8 @@ Prometheus 是一款面向 Windows 的英雄联盟第三方桌面助手，通过
 > 使用前请了解并遵守所在地区的游戏规则及相关服务条款。
 
 > [!WARNING]
-> **应用内在线更新尚未完成。** 当前版本不能直接在应用中下载和安装新版本。
-> 需要升级时，请前往 [GitHub Releases](https://github.com/iamlovedit/Prometheus/releases)
-> 手动下载最新的 MSI 安装包或便携 ZIP。
+> 设置页支持检查、下载和重启更新：便携版优先文件级增量，不可用时回退全量；MSI 安装版使用完整 MSI 在线升级。
+> 旧客户端首次需要从 [GitHub Releases](https://github.com/iamlovedit/Prometheus/releases) 手动安装包含此功能的新版本。
 
 ## 📖 导航
 
@@ -191,7 +190,7 @@ Prometheus 是一款面向 Windows 的英雄联盟第三方桌面助手，通过
 - 自动接受对局和断线自动重连；
 - 可选的运行日志与诊断面板；
 - 查看当前应用版本和版本检查入口；
-- 在线下载、自动安装与回滚链路尚未完成，更新需要手动下载安装包。
+- 下载更新、取消或续传，并在准备完成后重启安装；便携版增量失败自动回退全量，新版启动失败恢复旧版；MSI 安装版由安装器升级。
 
 ![软件设置](./doc/images/Setting.png)
 
@@ -210,7 +209,7 @@ Prometheus 将“本地连接、凭据隔离、可控自动化”作为重要设
 | 诊断日志 | 默认关闭，可在运行时启停；敏感字段在进入日志前进行脱敏 |
 | 隐私数据 | 不记录房间密码、完整命令行、完整 Riot ID、PUUID、聊天或个性签名正文 |
 | 日志保留 | 诊断文件按天滚动并执行 7 天保留策略，关闭日志不会删除未过期的历史文件 |
-| 当前发布 | GitHub Actions 构建 self-contained ZIP 与 MSI；应用内签名更新和自动回滚属于后续计划 |
+| 当前发布 | GitHub Actions 构建 self-contained ZIP、文件清单、增量包及 MSI；下载验证 SHA-256，便携版支持启动失败回滚 |
 
 > [!NOTE]
 > 核心 LCU 功能在本机完成，但英雄梯度和推荐数据等能力需要访问公共 HTTPS 服务。
@@ -221,9 +220,8 @@ Prometheus 将“本地连接、凭据隔离、可控自动化”作为重要设
 ## 📦 下载与使用
 
 > [!WARNING]
-> 应用内在线更新目前不可用。发现新版本后，需要关闭 Prometheus，
-> 前往 [GitHub Releases](https://github.com/iamlovedit/Prometheus/releases)
-> 下载新的 MSI 安装包或便携 ZIP，并手动完成升级。
+> 旧客户端需手动安装一次支持在线更新的版本；之后在设置页检查并下载，准备完成后点击“重启并更新”。
+> 仍可从 [GitHub Releases](https://github.com/iamlovedit/Prometheus/releases) 手动下载。
 
 ### 系统要求
 
@@ -244,6 +242,10 @@ MSI 默认安装到当前用户目录，不需要管理员权限；卸载不会�
 应用关闭主窗口后可以继续驻留系统托盘。
 
 ### 更新现有版本
+
+支持在线更新的客户端可在设置页依次点击“检查更新”“下载更新”“重启并更新”。便携版仅下载匹配基础版本的变更文件；无匹配增量包或基础文件损坏时使用完整 ZIP。MSI 安装版下载完整 MSI，保持安装器注册状态一致。
+
+旧客户端或需要手动安装时：
 
 - **MSI 安装用户**：关闭 Prometheus，下载最新的 <code>Prometheus-&lt;version&gt;-win-x64.msi</code>
   并运行安装程序完成升级；
@@ -301,15 +303,14 @@ Prometheus 尊重客户端当前阶段的身份隐藏规则。选人阶段不会
 <summary><strong>Prometheus 是否需要联网？</strong></summary>
 
 核心 LCU 通信直接连接本机客户端。英雄梯度和推荐数据可能访问公共 HTTPS 服务，
-但这些请求不会携带 LCU Token。应用内在线更新当前尚未启用。
+但这些请求不会携带 LCU Token。版本检查和更新包下载连接公开 GitHub Releases，不携带 LCU 凭据或用户数据。
 
 </details>
 
 <details>
 <summary><strong>如何更新 Prometheus？</strong></summary>
 
-当前需要前往 [GitHub Releases](https://github.com/iamlovedit/Prometheus/releases)
-手动下载最新 MSI 安装包或便携 ZIP。应用中的在线下载、自动安装和失败回滚功能尚未完成。
+在设置页检查、下载并重启更新。便携版支持文件级增量、全量回退和启动失败回滚；MSI 安装版使用完整 MSI 升级。旧客户端首次仍需从 [GitHub Releases](https://github.com/iamlovedit/Prometheus/releases) 手动安装支持在线更新的版本。
 
 </details>
 
@@ -354,7 +355,7 @@ dotnet test src/Prometheus.slnx --collect:"XPlat Code Coverage"
 | <code>src/Prometheus.Core/</code> | 共享模型、事件、MVVM 基类、本地化与资源 |
 | <code>src/Prometheus.Shared/</code> | 可复用控件和展示模型 |
 | <code>src/Services/</code> | LCU 通信、业务服务契约与实现 |
-| <code>src/Prometheus.Updater/</code> | 桌面更新界面 |
+| <code>src/Prometheus.Updater/</code> | 独立安装进程、便携版回滚与 MSI 升级交接 |
 | <code>src/Prometheus.Update/</code> | 更新协议与共享更新逻辑 |
 | <code>src/Tests/</code> | xUnit 测试项目 |
 | <code>specs/</code> | 功能行为、可信边界和验收标准的权威说明 |

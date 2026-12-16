@@ -10,6 +10,8 @@ public static class UpdateProtocol
     public const string UpdaterExecutableName = "Prometheus.Updater.exe";
     public const string GitHubApiAccept = "application/vnd.github+json";
     public const string GitHubApiVersion = "2022-11-28";
+    public const string ManifestFileName = "prometheus-manifest.json";
+    public const string DeltaManifestFileName = "prometheus-delta.json";
 }
 
 public sealed class GitHubRelease
@@ -49,6 +51,7 @@ public sealed class UpdateDownloadMetadata
     public string Version { get; set; } = string.Empty;
     public string AssetName { get; set; } = string.Empty;
     public long AssetSize { get; set; }
+    public string Sha256 { get; set; } = string.Empty;
 }
 
 public sealed class UpdateApplyPlan
@@ -62,11 +65,39 @@ public sealed class UpdateApplyPlan
     public string PackagePath { get; set; } = string.Empty;
     public long PackageSize { get; set; }
     public string PackageSha256 { get; set; } = string.Empty;
+    public string? PreparedRoot { get; set; }
+    public string? PreparedManifestSha256 { get; set; }
+    public bool IsMsi { get; set; }
+}
+
+public sealed class UpdateFile
+{
+    public string Path { get; set; } = string.Empty;
+    public long Size { get; set; }
+    public string Sha256 { get; set; } = string.Empty;
+}
+
+public sealed class UpdateFileManifest
+{
+    public int SchemaVersion { get; set; } = UpdateProtocol.SchemaVersion;
+    public string Version { get; set; } = string.Empty;
+    public string RuntimeIdentifier { get; set; } = UpdateProtocol.WindowsX64Rid;
+    public List<UpdateFile> Files { get; set; } = [];
+}
+
+public sealed class UpdateDeltaManifest
+{
+    public int SchemaVersion { get; set; } = UpdateProtocol.SchemaVersion;
+    public string BaseVersion { get; set; } = string.Empty;
+    public UpdateFileManifest Target { get; set; } = new();
+    public List<string> PayloadPaths { get; set; } = [];
 }
 
 [JsonSerializable(typeof(GitHubRelease))]
 [JsonSerializable(typeof(UpdateDownloadMetadata))]
 [JsonSerializable(typeof(UpdateApplyPlan))]
+[JsonSerializable(typeof(UpdateFileManifest))]
+[JsonSerializable(typeof(UpdateDeltaManifest))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 public partial class UpdateJsonContext : JsonSerializerContext
