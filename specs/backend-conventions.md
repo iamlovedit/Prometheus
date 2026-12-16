@@ -1,389 +1,191 @@
 # 后端约定
 
-> 适用范围：`src/Services/` 全部代码，以及任何需要与英雄联盟客户端（LCU）或外部数据源通信的功能模块。
-> 本文档是新增服务、新增端点、改造现有服务时的**强制约定**。与本文冲突的存量代码属于待还债，重构时应向本文收敛。
+适用于 `src/Services/` 和所有访问英雄联盟客户端（LCU）或外部数据源的模块。新增与改造均须遵守，存量代码在重构时按此收敛。
 
----
+## 1. 服务边界
 
-## 1. 术语与整体架构
+Prometheus 不依赖自建服务端。View 和 ViewModel 只通过 `Prometheus.Services.Interfaces` 访问数据，不直接发送 HTTP 或 WebSocket 请求。实现在 `Prometheus.Services`。
 
-### 1.1 术语
+| 职责 | 入口 |
+| --- | --- |
+| 进程探测、启动参数、客户端控制与队列 | `IClientService` |
+| LCU REST 与公开游戏数据 | `IHttpService` |
+| LCU WebSocket 连接与订阅 | `ILeagueClient` |
+| 资料、段位、战绩、对局操作与推荐 | `ISummonerService`、`IGameService` |
+| 实时对局快照与自动化 | `IMatchService` |
+| 游戏静态资源缓存、WPF 主题与语言资源 | `IGameResourceManager`、`IResourceService` |
 
-| 术语 | 说明 |
-|------|------|
-| LCU | League Client Update，英雄联盟客户端内置的本地服务，对外暴露 HTTPS REST 与 WAMP WebSocket |
-| Port / Token | LCU 启动时随机分配的监听端口与 remoting 令牌，从 `LeagueClientUx` 进程命令行提取 |
-| 服务层 | `src/Services/Prometheus.Services`（实现）与 `src/Services/Prometheus.Services.Interfaces`（契约） |
-| 快照（Snapshot） | `MatchService` 发布的不可变状态对象（如 `LiveMatchSnapshot`），每次变更整体替换 |
+游戏数据端点见[端点清单](#10-端点清单)。GitHub Releases 的发布、下载与安装见[自动更新](./automatic-updates.md)。
 
-### 1.2 数据来源分层
+## 2. 连接引导
 
-Prometheus 没有自建服务端。全部数据来自三类来源，**模块（View/ViewModel）只允许通过服务层访问，禁止直接发起 HTTP/WebSocket 请求**：
-
-```
-┌──────────────────────────────────────────────────────┐
-│  Modules (ViewModels)                                │
-│   └─ 只依赖 Prometheus.Services.Interfaces 中的接口    │
-├──────────────────────────────────────────────────────┤
-│  Services                                            │
-│   ├─ IHttpService        LCU REST 统一入口（单例）     │
-│   ├─ ILeagueClient       LCU WebSocket 生命周期（单例）│
-│   ├─ IClientService      进程探测 / port+token 提取   │
-│   ├─ IMatchService       对局状态编排 + 快照发布       │
-│   ├─ ISummonerService / IGameService / ... 业务端点   │
-│   └─ IGameResourceManager 游戏资源本地缓存             │
-├──────────────────────────────────────────────────────┤
-│  数据来源                                             │
-│   1. LCU REST      https://127.0.0.1:{port}          │
-│   2. LCU WebSocket wss://127.0.0.1:{port} (WAMP)     │
-│   3. 外部数据源     op.gg 类公开接口（见 §10.3）        │
-└──────────────────────────────────────────────────────┘
-```
-
----
-
-## 2. 连接引导（Bootstrap）
-
-### 2.1 Port / Token 提取
-
-实现在 `ClientService`（`src/Services/Prometheus.Services/Client/ClientService.cs`）：
-
-1. `Process.GetProcesses()` 查找进程名 **`LeagueClientUx`**；找不到视为"客户端未运行"，返回 `0` / `null`，**不得抛异常**。
-2. 通过 WMI 查询 `SELECT CommandLine FROM Win32_Process WHERE ProcessId = {pid}` 取得完整命令行。
-3. 用 Win32 `CommandLineToArgvW` 拆分参数（**禁止用空格 `Split`**，路径含空格时会出错），再按 `=` 拆成字典。
-4. 必需键：
-   - `--app-port` → LCU HTTPS/WSS 端口
-   - `--remoting-auth-token` → 认证令牌
-5. 两者任一缺失/为空 → 连接失败，进入重试（见 §4.4）。
-
-```csharp
-// 约定用法（LeagueClient.TryConnect）
-var processId = _clientService.GetClientProcessId();
-var argsMap   = _clientService.GetClientCommandLines();
-if (processId <= 0 || argsMap is null ||
-    !argsMap.TryGetValue("--app-port", out var port) ||
-    !argsMap.TryGetValue("--remoting-auth-token", out var token) ||
-    string.IsNullOrWhiteSpace(port) || string.IsNullOrWhiteSpace(token))
-{
-    return false; // 静默失败，由重试循环兜底
-}
-```
-
-### 2.2 初始化顺序
-
-`ILeagueClient`（WebSocket）先于 `IHttpService`（REST）建立连接；HTTP 服务在 WebSocket 首次连接成功后初始化（见 `MatchService`：`HttpService.Initialize(port, token)`）。**任何业务代码在 `IHttpService.IsInitialized == false` 时不得假设请求会成功**——未初始化时所有 `IHttpService` 方法返回 `default` 而不是抛异常（见 §6.1）。
-
-### 2.3 连接标识
-
-一次连接的指纹为 `{ProcessId}:{Port}:{Token}`（`MatchService` 中的 `connectionId`）。客户端重启后指纹变化，必须重新 `Initialize` HTTP 服务并丢弃旧快照。
-
----
+1. `ClientService` 通过 `Process.GetProcesses()` 查找 `LeagueClientUx`。进程不存在时返回 `0` 或 `null`，不抛异常。
+2. 用 WMI 查询 `SELECT CommandLine FROM Win32_Process WHERE ProcessId = {pid}`。用 `CommandLineToArgvW` 拆参数，再按 `=` 建字典。禁止按空格拆分，以兼容含空格的路径。
+3. `--app-port` 和 `--remoting-auth-token` 分别提供 HTTPS/WSS 端口和令牌。进程无效、参数缺失或为空时，本次连接失败，由 [WebSocket 连接循环](#5-websocket-事件) 重试。
+4. `ILeagueClient` 首次连接成功后，`MatchService` 调用 `IHttpService.Initialize(port, token)`，初始化成功后才发布 `Connected`。连接指纹 `{ProcessId}:{Port}:{Token}` 仅用于内部比较，变化时重新初始化 HTTP 并丢弃旧快照。
 
 ## 3. 认证与 TLS
 
-### 3.1 HTTP Basic 认证
+- 初始化时一次构造并复用 `Authorization: Basic base64("riot:" + token)`。`ShouldAuthenticate` 仅允许回环地址且协议、端口与认证基地址一致的请求携带凭据。绝对 URL 和重定向也不得泄漏凭据。
+- HTTP 与 `ClientWebSocket` 仅可对回环目标放宽自签名证书校验。其他目标必须通过正常 TLS 校验，禁止全局放行。
+- 令牌、完整命令行、含令牌的 URL 不得写入日志或提交到仓库，异常消息不得泄漏令牌。遵守[隐私与脱敏](./player-operation-logging.md#8-隐私与脱敏)。
 
-- 用户名固定为 **`riot`**，密码为 `--remoting-auth-token`。
-- 头部：`Authorization: Basic base64("riot:" + token)`，在 `HttpServiceBase.Initialize` 中构造一次，全生命周期复用。
-- **凭据只许附加到回环地址**：`ShouldAuthenticate` 仅当目标 URI 为 loopback 且 scheme/port 与已认证基地址完全一致时才附加 Authorization。防止 token 随重定向/绝对 URL 泄漏到外部主机。新增代码不得绕过该判断。
-
-### 3.2 TLS 证书
-
-- LCU 使用自签名证书。**只允许对 loopback 请求放宽证书校验**：
-
-```csharp
-ServerCertificateCustomValidationCallback = (request, cert, chain, errors) =>
-    request?.RequestUri?.IsLoopback == true || errors == SslPolicyErrors.None
-```
-
-- 公共 HTTPS（外部数据源）必须走正常证书校验，禁止全局 `return true`。
-- WebSocket 侧使用 .NET `ClientWebSocket`；证书回调仅允许 loopback 目标放宽校验，非 loopback 目标仍必须通过正常证书校验，禁止全局放行。
-
-### 3.3 保密要求
-
-- Token、完整命令行、含 token 的 URL **禁止写入日志、禁止提交到仓库**（与 `AGENTS.md` 一致）。
-- 异常信息向外抛出的消息不得包含 token。
-
----
-
-## 4. HTTP 约定（LCU REST）
-
-统一入口：`HttpServiceBase` + `HttpService`（`src/Services/Prometheus.Services/`）。
+## 4. HTTP 请求
 
 ### 4.1 HttpClient 生命周期
 
-- `Initialize(int port, string token)` 是**唯一**重建 `HttpClient` 的入口；参数校验：`port` 必须在 1–65535，`token` 非空，否则抛 `ArgumentOutOfRangeException` / `ArgumentException`。
-- 重建是原子替换：锁内交换字段，旧 client 在锁外 `Dispose`。**禁止**在锁内 dispose、禁止并发重建两条 client。
-- 固定配置：
+`HttpServiceBase.Initialize(int port, string token)` 是唯一重建入口。端口超出 1–65535 抛 `ArgumentOutOfRangeException`，令牌为空或空白抛 `ArgumentException`。禁止并发重建。锁内原子交换，锁外释放旧客户端。
 
-| 配置 | 值 | 原因 |
-|------|----|------|
-| BaseAddress | `https://127.0.0.1:{port}/` | LCU 本地服务 |
-| DefaultRequestVersion | HTTP/2.0 | LCU 支持 |
-| Timeout | 60 秒 | 部分 LCU 战绩与资源请求响应较慢 |
-| Accept | `application/json` | LCU 默认返回 JSON |
-| User-Agent | `LeagueOfLegendsClient/12.7.433.4138 (CEF 91)` | 模拟客户端 UA，避免被 LCU 拒绝 |
-| Connection | `keep-alive` | 复用连接 |
+- `BaseAddress=https://127.0.0.1:{port}/`，默认 HTTP/2.0，超时 60 秒。
+- `Accept: application/json`、`Connection: keep-alive`、`User-Agent: LeagueOfLegendsClient/12.7.433.4138 (CEF 91)`。
 
-### 4.2 URL 与查询串
+### 4.2 端点与参数
 
-- 端点一律写成**相对路径常量**（如 `lol-summoner/v1/current-summoner`），集中声明为服务类内的 `private const string`。禁止在调用处散落字符串字面量。
-- 查询参数以 `IEnumerable<string>` 传入，每个元素是**已编码**的 `"key=value"` 片段；`BuildRelativeUrl` 负责用 `?`/`&` 拼接（自动识别 URL 中已有的 `?`），`BuildQueryStringFromParameters` 自动丢弃空白片段。
-- GET 查询参数值必须调用方自行 `HttpUtility.UrlEncode`。Riot ID 搜索使用
-  `SummonerService.SearchSummonerByName` 将完整的 `gameName#tagLine` 拆分后通过
-  `lol-summoner/v1/summoners/aliases` 的 JSON body 提交，不得再把旧召唤师名单独传给
-  `lol-summoner/v1/summoners?name=`，否则新版 LCU 会返回 422。
+- LCU REST 端点在服务类顶部集中声明为 `private const string`，使用无前导 `/` 的相对路径和 `{0}` 格式占位符。先查 [REST 清单](#101-lcu-rest) 并复用已有服务。
+- GET 参数值由调用方用 `HttpUtility.UrlEncode` 编码，按 `IEnumerable<string>` 传入 `key=value` 片段。`BuildQueryStringFromParameters` 丢弃空白片段，`BuildRelativeUrl` 根据已有查询串选择 `?` 或 `&`。
+- `SummonerService.SearchSummonerByName` 拆分完整 `gameName#tagLine`，以 JSON 提交到 `summoners/aliases`。禁止用旧的 `lol-summoner/v1/summoners?name=` 查询单独昵称，以免返回 422。
 
-### 4.3 请求方法选择
+### 4.3 方法与序列化
 
-| 场景 | 方法 |
-|------|------|
-| 读取 JSON 为字符串 | `GetAsync(url, query)` |
-| 读取 JSON 并反序列化 | `GetAsync<T>(url, query)`（`T : class, new()`） |
-| 下载二进制（图片等） | `GetByteArrayResponseAsync(HttpMethod.Get, url)` |
-| 提交且无响应体消费 | `PostAsync(url, body)` |
-| 提交并消费响应 | `PostAsync<T>(url, body, query)` |
-| PUT / PATCH / DELETE | `SendAsync(HttpMethod.Xxx, url, body)` |
+| 场景 | `IHttpService` 方法 |
+| --- | --- |
+| 读取文本或反序列化 | `GetAsync(url, query)` 或 `GetAsync<T>(url, query)`，`T : class, new()` |
+| 二进制下载 | `GetByteArrayResponseAsync(HttpMethod.Get, url)` |
+| POST，无需或需要读取响应 | `PostAsync(url, body)` 或 `PostAsync<T>(url, body, query)` |
+| PUT、PATCH、DELETE | `SendAsync(HttpMethod.Xxx, url, body)` |
 
-- Body 序列化：`JsonConvert.SerializeObject(body)` + `Encoding.UTF8` + `application/json`（Newtonsoft.Json，全仓库统一，禁止混用 `System.Text.Json` 于 LCU 通信）。
-- 所有发送路径统一 `EnsureSuccessStatusCode()`——**非 2xx 即抛 `HttpRequestException`**，由调用方决定是否捕获（§6）。
+LCU 通信统一用 Newtonsoft.Json，禁止混用 `System.Text.Json`。请求体使用 `JsonConvert.SerializeObject(body)`、UTF-8 和 `application/json`。所有发送路径调用 `EnsureSuccessStatusCode()`，失败按[错误处理](#6-错误处理与降级)分层处理。
 
-### 4.4 取消与超时
+### 4.4 取消
 
-- 新接口方法必须暴露 `CancellationToken cancellationToken = default` 形参并透传到底（参考 `GameService.GetGameflowPhaseAsync`）。
-- 快照刷新类调用必须支持取消；长轮询/自动化任务（自动接受、自动重连）必须使用可取消的 `Task.Delay`，禁止 `Thread.Sleep`。
+新接口暴露 `CancellationToken cancellationToken = default` 并透传到底。快照刷新必须可取消。长轮询和自动化等待使用可取消的 `Task.Delay`，禁止 `Thread.Sleep`。
 
 ### 4.5 重试策略
 
-- 通用 HTTP 层**不做**隐式重试；重试是业务决策，集中在 `MatchService`：
-  - 自动接受对局（Accept）：`0ms → 500ms → 1500ms`
-  - 自动重连对局（Reconnect）：仅当当前阶段和 gameflow 会话阶段均为 `Reconnect`，且
-    `GameflowSession.GameClient.Running == true` 时执行 `0s → 2s → 5s`；游戏进程未运行时
-    不得发起请求，并取消当前阶段尚未执行的后续重试。每次调用重连 POST 前必须重新通过
-    `GET lol-gameflow/v1/gameflow-phase` 和 `GET lol-gameflow/v1/session` 确认上述条件；
-    HTTP 状态无法确认、已进入结算阶段或游戏进程已停止时不得发送重连请求。
-  - 自动选用 / 禁用英雄：只处理本人的 `isInProgress && !completed` 动作，按配置优先级最多尝试 3 个当前可用候选；禁用时必须排除队友预选英雄；通过 `/complete` 显式锁定。
-- 新增自动化动作应沿用"少量、递增延迟、可取消"的模式，禁止无限重试。
+通用 HTTP 层不隐式重试。`MatchService` 统一编排自动化，重试次数有限、延迟递增、支持取消。
 
----
+| 动作 | 尝试时机与条件 |
+| --- | --- |
+| 自动接受 | 依次延迟 0、500、1500 毫秒 |
+| 自动重连 | 依次延迟 0、2、5 秒。每次 POST 前重新执行 `GET lol-gameflow/v1/gameflow-phase` 和 `GET lol-gameflow/v1/session`。仅当两个阶段均为 `Reconnect` 且 `GameflowSession.GameClient.Running == true` 时发送。状态无法确认或已进入结算时禁止发送，进程停止还须取消本阶段剩余尝试 |
+| 自动选用或禁用 | 只处理本人的 `isInProgress && !completed` 动作。按配置优先级最多尝试 3 个当前可用候选，禁用时排除队友预选英雄。PATCH 使用对应的 `pick` 或 `ban`，再 POST 到 `/complete` 锁定 |
 
-## 5. WebSocket 约定（LCU 事件）
+## 5. WebSocket 事件
 
-统一实现：`LeagueClient`（`src/Services/Prometheus.Services/Client/LeagueClient.cs`）。
-`ClientListener` 为旧实现（基于 Websocket.Client + Rx），**新代码一律使用 `ILeagueClient`**，旧实现逐步下线。
+新代码统一使用 `ILeagueClient` 和 `LeagueClient`，逐步移除旧的 `IClientListener` / `ClientListener`。
 
-### 5.1 协议
-
-- 地址：`wss://127.0.0.1:{port}/`，子协议 **`wamp`**，凭据 `riot:{token}`。
-- 连接成功后发送订阅帧：`[5, "OnJsonApiEvent"]`（WAMP SUBSCRIBE）。
-- 事件帧固定为三元数组：`[8, "OnJsonApiEvent", { data, eventType, uri }]`；非此形状（长度≠3、首元素≠8、事件名不符）直接丢弃。
-- 反序列化目标：`OnWebsocketEventArgs { dynamic Data; string EventType; string Uri; }`（`Prometheus.Core/Models`）。
-- 每个通过协议校验的 `OnJsonApiEvent` 必须在分发给全局观察者和 URI 订阅者之前记录一条
-  `Information` 级别的结构化诊断日志，固定属性为 `Kind=Diagnostic`、
-  `EventName=lcu.websocket.event.received`、`Category=WebSocket`、`Origin=Observed`、
-  `EventType`、脱敏后的 `Uri` 和脱敏后的 `Data`。无论是否存在 URI 订阅者都必须记录，
-  同一个接收帧只记录一次。
-- `Data` 允许完整记录经过统一递归脱敏后的 JSON；禁止把原始帧、原始 `Data` 或任何未经脱敏的
-  中间字符串传给 Serilog。具体脱敏规则以
-  [玩家操作日志规范 §8.3](./player-operation-logging.md#83-lcu-websocket-订阅事件诊断日志) 为准。
-
-### 5.2 生命周期
-
-- `StartAsync` 启动一个**可重启的连接循环**：意外断开后每 2 秒（`RetryDelay`）重试，直到 `StopAsync` 取消。
-- `StartAsync` 的返回值只代表**首次尝试**结果；后续断线重连通过 `OnConnected` / `OnDisconnected` 事件通知。
-- `StopAsync` 是确定性停止：取消 CTS → 关闭 socket（`CloseStatusCode.Normal`）→ 等待重试循环退出 → 发 `OnDisconnected`（仅当之前处于已连接态）。
-- 生命周期由 `_lifecycleGate`（SemaphoreSlim）串行化；Start/Stop 可重入且幂等。
-
-### 5.3 订阅
-
-- `Subscribe(uri, Action<OnWebsocketEventArgs>)`：按 URI 精确匹配分发；同一回调重复订阅会被去重。
-- `Unsubscribe(uri, action)` 必须在 ViewModel 销毁时调用，防止泄漏。
-- 单个订阅者抛异常**不得**影响其他订阅者（实现内已逐回调 try/catch）；订阅者回调在 socket 接收线程上执行，**回调内禁止直接操作 UI**，需自行 `Dispatcher.Invoke` 或转快照。
-- 全局事件流（`OnWebsocketEvent`）与按 URI 订阅（`_eventsMap`）并存；新功能优先用按 URI 订阅。
-
-### 5.4 线程模型
-
-- 连接状态用 `lock (_stateSync)` 保护；订阅表用独立的 `_subscriptionsSync`。**两个锁不得嵌套顺序颠倒**，新代码沿用现有顺序（state → subscriptions，不反向）。
-- `TaskCompletionSource` 信号一律 `RunContinuationsAsynchronously`，避免续体占用 socket 线程。
-
----
+| 环节 | 约定 |
+| --- | --- |
+| 协议 | `ClientWebSocket` 连接 `wss://127.0.0.1:{port}/`，子协议 `wamp`，凭据 `riot:{token}`。连接后发送 `[5, "OnJsonApiEvent"]`。仅接受三元帧 `[8, "OnJsonApiEvent", { data, eventType, uri }]`，解析为 `OnWebsocketEventArgs`（`dynamic Data`、`string EventType`、`string Uri`），其他帧丢弃。 |
+| 启动与重连 | `StartAsync` 启动可重启的循环，返回值只代表首次尝试。连接失败或意外断开后每 2 秒重试，直至 `StopAsync` 取消。后续连接变化由 `OnConnected` / `OnDisconnected` 通知。 |
+| 停止 | 取消 CTS，以 `WebSocketCloseStatus.NormalClosure` 关闭连接，等待循环退出。仅此前已连接时发送 `OnDisconnected`。`_lifecycleGate`（`SemaphoreSlim`）串行化启停，重复调用保持幂等、可重入。 |
+| 订阅 | 优先用 `Subscribe(uri, action)` 精确匹配 [URI](#102-websocket-订阅-uri)，相同回调去重。ViewModel 销毁时调用 `Unsubscribe(uri, action)`。 |
+| 分发 | 启用日志时，先按 [WebSocket 诊断与脱敏规则](./player-operation-logging.md#83-lcu-websocket-订阅事件诊断日志) 记录每个合法帧一次，再分发给 `OnWebsocketEvent` 和 URI 订阅者。逐个隔离回调异常。回调运行在接收线程，更新 UI 须经 Dispatcher 或快照。 |
+| 并发 | `_stateSync` 保护连接状态，`_subscriptionsSync` 保护订阅表，嵌套时只允许先状态后订阅。`TaskCompletionSource` 使用 `RunContinuationsAsynchronously`。 |
 
 ## 6. 错误处理与降级
 
-### 6.1 未初始化
+| 层级 | 行为 |
+| --- | --- |
+| `IHttpService` | 未初始化时公开请求方法返回 `default`，不抛异常。调用方容忍空值，用 `IsInitialized` 或 `IMatchService.Current.ConnectionState` 区分离线与无结果 |
+| `HttpServiceBase` | 已发送请求的非 2xx 响应抛 `HttpRequestException` |
+| 业务服务 | 404、解析失败等可预期错误记 `Log.Error` 并返回 `default`，其他异常向上抛 |
+| `MatchService` | 捕获异常，转为快照的 `Error` 或 `DataQuality.Stale`，不得传播到 UI |
+| ViewModel | 读取快照和服务结果，捕获异常须记录，不可静默吞错 |
 
-`IHttpService` 未初始化时所有方法返回 `default`（不抛）。调用方必须容忍 `null`/空字符串结果。需要区分"未连接"与"查询无结果"时，先查 `IMatchService.Current.ConnectionState` 或 `IHttpService.IsInitialized`。
+正式代码使用 Serilog，禁止 `Console.WriteLine` 和 `Debug.WriteLine`。诊断与业务事件均受[日志开关、归属及脱敏规则](./player-operation-logging.md)约束。
 
-### 6.2 异常分级
+## 7. 服务组织
 
-| 层级 | 约定 |
-|------|------|
-| 传输层（HttpServiceBase） | 非 2xx 抛 `HttpRequestException`；未初始化抛 `InvalidOperationException`（仅 `CreateRequestMessage`，公开方法已前置拦截） |
-| 服务层（*Service） | 可预期的失败（404、解析失败）→ 返回 `default` 并 `Log.Error`；不可预期的异常向上抛 |
-| 编排层（MatchService） | 捕获一切，转化为快照的 `Error` / `DataQuality.Stale`，不得让异常击穿到 UI |
-| ViewModel | 只读快照与服务返回值，禁止 try/catch 后静默吞掉（日志必填） |
-
-### 6.3 日志
-
-- 使用 **Serilog**（`Log.Error(ex, ...)`），禁止 `Console.WriteLine` / `Debug.WriteLine` 进入正式代码。
-- 日志中不得出现 token（§3.3）、不得打印完整响应体中的用户隐私字段。
-- LCU WebSocket 事件在 `LeagueClient` 的统一接收边界记录；允许记录递归脱敏后的完整事件
-  `Data`，但禁止记录原始帧或未脱敏 `Data`。脱敏失败时只记录安全占位值和错误类型，禁止回退到原始数据。
-- 具有业务意义的玩家操作、自动化动作和其执行结果还必须遵守
-  [玩家操作日志规范](./player-operation-logging.md)。
-
----
-
-## 7. 服务层组织约定
-
-### 7.1 契约与实现分离
-
-- 接口在 `Prometheus.Services.Interfaces`，实现在 `Prometheus.Services`，命名 `IXxxService` ↔ `XxxService`。
-- 接口方法注释写明：对应的 LCU 端点、LCU 不可用时的返回行为、是否支持取消。
-
-### 7.2 依赖注入
-
-- 全部服务在 Shell 的 `App.RegisterTypes` 中注册为**单例**（`RegisterSingleton`）。服务不得持有对具体模块/View 的引用。
-- 构造注入只允许依赖其他服务接口或 `IContainerExtension`（`GameResourceManager` 现状），禁止 `new` 其他服务。
-
-### 7.3 端点常量
-
-- 每个服务类顶部集中声明 `private const string` 端点；带占位的用 `string.Format` 风格 `{0}`。
-- 端点路径**不带前导 `/`**（`MatchService` 中带 `/` 的常量为历史遗留，改动时顺手去掉）。
-
-### 7.4 现有服务清单
-
-| 接口 | 实现 | 职责 |
-|------|------|------|
-| `IHttpService` | `HttpService` | LCU REST 统一入口 |
-| `ILeagueClient` | `LeagueClient` | LCU WebSocket 生命周期与订阅分发 |
-| `IClientListener` | `ClientListener` | （旧）WebSocket 监听，待下线 |
-| `IClientService` | `ClientService` | 进程探测、命令行提取、客户端 UX 控制（ux-show/ux-flash/ux-minimize/unload）、安装目录、队列数据 |
-| `ISummonerService` | `SummonerService` | 召唤师查询、段位、战绩列表、生涯背景 |
-| `IGameService` | `GameService` | 对局会话、BP 操作、符文页、聊天状态、外部数据（英雄梯度/推荐符文） |
-| `IMatchService` | `MatchService` | 对局全阶段状态编排，发布 `LiveMatchSnapshot`，自动接受/自动重连 |
-| `IGameResourceManager` | `GameResourceManager` | 游戏静态资源（装备/符文/英雄/头像）拉取与本地文件缓存 |
-| `IResourceService` | `ResourceService` | 主题/语言/段位图标等 WPF 资源切换 |
-| `IGameAutomationSettings` | `GameAutomationSettings` | 自动化开关的 JSON 持久化（损坏文件按默认关闭处理，线程安全） |
-| `IQuickMatchSettings` | `QuickMatchSettings` | 上次快速匹配队列的本地 JSON 持久化与变更通知（损坏或无效值回退单双排） |
-
----
+- 契约与实现按 `IXxxService` / `XxxService` 配对。接口注释写明端点、LCU 不可用时的返回值和取消支持。
+- 在 Shell 的 `App.RegisterTypes` 注册单例（`RegisterSingleton`）。构造注入只依赖服务接口或 `IContainerExtension`，不得自行创建其他服务或持有模块、View 引用。
+- `IGameAutomationSettings` 线程安全地持久化自动化开关到 JSON，文件损坏时默认关闭。`IQuickMatchSettings` 用 JSON 保存[上次快速模式](./quick-match-lobbies.md)，变更时通知订阅者。
+- 改造进程探测时移除标记为 `[Obsolete]` 的 `ClientService.GetCommandLines`，沿用连接引导中的参数解析方式。
 
 ## 8. 快照与状态发布
 
-`MatchService` 是"实时对局"领域唯一的写入者，约定：
+`MatchService` 是实时对局唯一写入者。用 `CopySnapshot` 创建新实例，发布后保持 `LiveMatchSnapshot` 不可变。UI 只读 `Current`、订阅 `SnapshotChanged`，无需加锁，不另存派生状态。按[连接状态](./client-dependent-navigation.md#导航与连接状态)、`DataQuality`（`Full`、`Partial`、`Stale`）和 `Error` 降级展示。
 
-1. **不可变替换**：每次发布一个全新 `LiveMatchSnapshot` 实例（`CopySnapshot` 后改字段），读者无需加锁。
-2. **单一事实源**：UI 只读 `Current` + 订阅 `SnapshotChanged`，不得自行缓存派生状态。
-3. **连接态机**：`Disconnected → Connected`，数据质量 `Full / Partial / Stale` 与 `Error` 字段随快照携带，UI 据此降级展示。
-4. **阶段版本**：`_phaseVersion/_phaseInstance` 单调递增，自动化动作（接受/重连）按实例去重，防止同一阶段重复执行。
-5. 新的"实时"状态域必须沿用同一模式（快照不可变 + 事件 + 取消令牌），禁止引入第二种推送机制。
+`_phaseVersion` 和 `_phaseInstance` 单调递增，自动接受和重连按阶段实例去重。跨模块实时状态扩展快照，新实时领域也使用不可变快照、事件和取消令牌，不另建推送机制。
 
 ### 8.1 实时阵容分阶段加载
 
-实时阵容与最近战绩必须按游戏阶段渐进加载，禁止在选人阶段提前查询敌方身份：
+| 阶段 | 己方 | 敌方 |
+| --- | --- | --- |
+| `ChampSelect` | 仅解析可见成员，每人加载最近 20 场 | 隐藏占位，禁止用提前出现的 gameflow PUUID 查询身份或战绩 |
+| `GameStart` | 保留选人阵容 | 保持隐藏，双方均不启动资料查询 |
+| `InProgress` | 按 gameflow 阵容复用已加载数据 | 只为首次出现的敌方 PUUID 加载召唤师、段位和最近 20 场 |
 
-1. `ChampSelect` 只解析并加载己方可见成员；每名己方成员查询固定的最近 20 场战绩。敌方保持隐藏占位，不得使用 gameflow 会话中提前出现的敌方 PUUID 发起查询。
-2. `GameStart` 仅作为阶段过渡，保留 `ChampSelect` 已发布的己方阵容，不启动双方玩家资料查询。
-3. `InProgress` 使用 gameflow 双方阵容，只对首次出现的敌方 PUUID 加载召唤师、段位和最近 20 场战绩；己方沿用 `ChampSelect` 已加载的数据。
-4. 同一局中相同 PUUID 的自动加载结果必须跨阵容事件和阶段切换复用。英雄、技能、位置或重复 WebSocket 事件变化不得重复查询已成功或已失败的玩家资料。
-5. 单个玩家加载失败只把该玩家标记为失败，不得清空整队去重状态或由后续相同 WebSocket 事件立即重试。用户主动刷新时允许清空玩家缓存并重新加载。
-6. 相同 raw phase 的重复 `/lol-gameflow/v1/gameflow-phase` 事件不得再次执行全量阶段 HTTP 刷新；`_refreshGate` 只用于串行化真实刷新，不能代替事件去重。
+- 同一局按 PUUID 跨事件、跨阶段复用成功和失败结果。英雄、技能、位置变化或重复事件不触发重查。失败只标记该玩家，保留整队去重状态，用户主动刷新可清缓存重载。
+- 重复的 `/lol-gameflow/v1/gameflow-phase` 原始阶段值不触发全量 HTTP 刷新。`_refreshGate` 只串行化真实刷新，事件须单独去重。
 
----
+## 9. 资源缓存
 
-## 9. 资源缓存约定
-
-`GameResourceManager` 负责把 LCU 静态资源落到本地：
-
-- 缓存目录常量集中在 `Prometheus.Core/ParameterNames`（`Equipments`、`Perks`、`Skins`、`Spells`、`ChampoinIcon`、`ProfileIcon` 等）。
-- **写前查存在**：`File.Exists` 命中即返回本地路径；未命中才走 `GetByteArrayResponseAsync` 下载并 `File.WriteAllBytesAsync`。
-- 失败降级：装备图标缺失回退 `gp_ui_placeholder.png`，召唤师技能回退 `summoner_empty.png`；下载失败记日志并返回 `default`，不得抛到 UI。
-- 内存缓存（`_equipments/_spells/_perks`）懒加载，单例生命周期内有效；**不保证线程安全的字段禁止跨线程新增写入路径**。
-- 缓存文件属于可再生数据，删除后应能自愈；清理逻辑不得触碰 `LocalResourceDirectory` 之外的目录。
-
----
+- `GameResourceManager` 使用 `Prometheus.Core/ParameterNames` 中的 `Equipments`、`Perks`、`Skins`、`Spells`、`ChampoinIcon`、`ProfileIcon` 等目录常量。仅可在 `LocalResourceDirectory` 内清理，可再生资源删除后应能恢复。
+- `File.Exists` 命中直接返回路径，未命中才用 `GetByteArrayResponseAsync` 下载并 `File.WriteAllBytesAsync` 写入。内存元数据在单例生命周期内懒加载，不对非线程安全字段新增跨线程写入。
+- 装备、召唤师技能缺图分别回退 `gp_ui_placeholder.png`、`summoner_empty.png`。下载失败记日志并返回 `default`，不得抛到 UI。
 
 ## 10. 端点清单
 
-### 10.1 LCU REST（基地址 `https://127.0.0.1:{port}`）
+### 10.1 LCU REST
 
-| 端点 | 方法 | 用途 | 调用方 |
-|------|------|------|--------|
-| `data-store/v1/install-dir` | GET | 客户端安装目录 | `ClientService` |
-| `riotclient/unload` · `ux-show` · `ux-flash` · `ux-minimize` | POST | 退出 / 置前 / 闪烁 / 最小化客户端 | `ClientService` |
-| `lol-game-queues/v1/queues` | GET | 队列模式数据 | `ClientService` |
-| `lol-summoner/v1/current-summoner` | GET | 当前登录召唤师 | `SummonerService` |
-| `lol-summoner/v1/summoners/aliases` | POST | 按完整 Riot ID 搜索；body 为 `[{gameName, tagLine}]` | `SummonerService` |
-| `lol-summoner/v2/summoners/puuid/{puuid}` | GET | 按 PUUID 查询 | `SummonerService` |
-| `lol-ranked/v1/ranked-stats/{puuid}` | GET | 排位段位 | `SummonerService` |
-| `lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex=19` | GET | 最近 20 场战绩；所有调用方使用同一固定窗口以规避 LCU 路径缓存 | `SummonerService` |
-| `lol-match-history/v1/games/{gameId}` | GET | 单局详情 | `GameService` |
-| `lol-collections/v1/inventories/{summonerId}/backdrop` | GET | 生涯背景 | `SummonerService` |
-| `lol-summoner/v1/current-summoner/summoner-profile` | GET / POST | 读 / 写生涯背景（`{key:"backgroundSkinId", value}`） | `GameResourceManager` |
-| `lol-summoner/v1/current-summoner/icon` | PUT | 设置召唤师头像 | `GameService` |
-| `lol-chat/v1/me` | PUT | 在线状态 / 签名 / 展示段位 | `GameService` |
-| `lol-lobby/v2/lobby` | GET / POST | 房间快照 / 创建训练模式、创建匹配房间或切换现有匹配房间队列 | `MatchService` / `GameService` |
-| `lol-matchmaking/v1/search` | GET | 匹配中状态 | `MatchService` |
-| `lol-matchmaking/v1/ready-check` · `/accept` | GET / POST | 就绪检查 / 接受对局 | `MatchService` / `GameService` |
-| `lol-champ-select/v1/session` | GET | BP 会话快照 | `MatchService` / `GameService` |
-| `lol-champ-select/v1/session/actions/{actionId}` · `/complete` | PATCH / POST | 更新选择 / 禁用英雄动作，并显式锁定当前动作 | `GameService` / `MatchService` |
-| `lol-champ-select/v1/session/bench/swap/{championId}` | POST | 大乱斗替补席交换英雄 | `GameService` / `MatchService` |
-| `lol-champ-select/v1/current-champion` · `pickable-champion-ids` · `bannable-champion-ids` · `pin-drop-notification` | GET | 当前英雄 / 当前可选与可禁用列表 / 分边；旧客户端列表端点仅作 404 兼容回退 | `GameService` |
-| `lol-gameflow/v1/gameflow-phase` | GET | 对局阶段（Lobby/ChampSelect/InProgress…） | `MatchService` |
-| `lol-gameflow/v1/session` | GET | 对局会话全量 | `MatchService` / `GameService` |
-| `lol-gameflow/v1/reconnect` | POST | 重连对局 | `GameService` |
-| `lol-end-of-game/v1/eog-stats-block` | GET | 结算数据 | `MatchService` |
-| `lol-perks/v1/pages` · `/pages/{id}` · `/currentpage` | GET / POST / PUT / DELETE | 符文页 CRUD 与当前页确认 | `GameService` |
-| `lol-game-data/assets/v1/champion-summary.json` · `champions/{id}.json` | GET | 英雄数据 | `GameResourceManager` / `GameService` |
-| `lol-game-data/assets/v1/items.json` · `perks.json` · `summoner-spells.json` · `profile-icons.json` | GET | 装备/符文/技能/头像数据 | `GameResourceManager` / `GameService` |
-| `lol-game-data/assets/v1/profile-icons/{id}.jpg` · `champion-icons/{id}.png` | GET（二进制） | 图标下载 | `GameResourceManager` |
+| 相对路径 | 方法与用途 | 服务 |
+| --- | --- | --- |
+| `data-store/v1/install-dir` | GET 安装目录 | `ClientService` |
+| `riotclient/unload`、`riotclient/ux-show`、`riotclient/ux-flash`、`riotclient/ux-minimize` | POST 退出、置前、闪烁、最小化 | `ClientService` |
+| `lol-game-queues/v1/queues` | GET 队列数据 | `ClientService` |
+| `lol-summoner/v1/current-summoner` | GET 当前账号 | `SummonerService` |
+| `lol-summoner/v1/summoners/aliases` | POST `[{gameName, tagLine}]` 搜索 Riot ID | `SummonerService` |
+| `lol-summoner/v2/summoners/puuid/{puuid}` | GET 召唤师 | `SummonerService` |
+| `lol-ranked/v1/ranked-stats/{puuid}` | GET 段位 | `SummonerService` |
+| `lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex=19` | GET 最近 20 场。所有调用方固定此窗口，规避 LCU 路径缓存 | `SummonerService` |
+| `lol-match-history/v1/games/{gameId}` | GET 单局详情 | `GameService` |
+| `lol-collections/v1/inventories/{summonerId}/backdrop` | GET 生涯背景 | `SummonerService` |
+| `lol-summoner/v1/current-summoner/summoner-profile` | GET / POST 生涯背景 `{key:"backgroundSkinId", value}` | `GameResourceManager`、`GameService` |
+| `lol-summoner/v1/current-summoner/icon` | PUT 头像 | `GameService` |
+| `lol-chat/v1/me` | PUT 在线状态、签名、展示段位 | `GameService` |
+| `lol-lobby/v2/lobby` | GET 房间，POST 创建训练房、匹配房或切换队列 | `MatchService`、`GameService` |
+| `lol-matchmaking/v1/search` | GET 匹配状态 | `MatchService`、`GameService` |
+| `lol-matchmaking/v1/ready-check` | GET 就绪检查，POST 子路径 `/accept` 接受 | `MatchService`、`GameService` |
+| `lol-champ-select/v1/session` | GET 选人会话 | `MatchService`、`GameService` |
+| `lol-champ-select/v1/session/actions/{actionId}` | PATCH 选禁，POST 子路径 `/complete` 锁定 | `GameService`、`MatchService` |
+| `lol-champ-select/v1/session/bench/swap/{championId}` | POST 大乱斗替补席交换 | `GameService`、`MatchService` |
+| `lol-champ-select/v1/current-champion`、`lol-champ-select/v1/pin-drop-notification` | GET 当前英雄、分边 | `GameService` |
+| `lol-champ-select/v1/pickable-champion-ids`、`lol-champ-select/v1/bannable-champion-ids` | GET 可选、可禁英雄列表，仅 404 时回退旧版 | `GameService` |
+| `lol-gameflow/v1/gameflow-phase`、`lol-gameflow/v1/session` | GET 对局阶段、完整会话 | `MatchService`、`GameService` |
+| `lol-gameflow/v1/reconnect` | POST 重连 | `GameService` |
+| `lol-end-of-game/v1/eog-stats-block` | GET 结算统计 | `MatchService`、`GameService` |
+| `lol-perks/v1/pages`、`lol-perks/v1/pages/{id}` | GET / POST 列出或新建，PUT / DELETE 按 ID 更新或删除 | `GameService` |
+| `lol-perks/v1/currentpage` | GET 当前符文页，确认应用结果 | `GameService` |
+| `lol-game-data/assets/v1/champion-summary.json`、`champions/{id}.json` | GET 英雄数据 | `GameResourceManager`、`GameService` |
+| `lol-game-data/assets/v1/items.json`、`perks.json`、`summoner-spells.json`、`profile-icons.json` | GET 装备、符文、技能、头像数据 | `GameResourceManager`、`GameService` |
+| `lol-game-data/assets/v1/profile-icons/{id}.jpg`、`champion-icons/{id}.png` | GET 二进制图标 | `GameResourceManager` |
 
-### 10.2 LCU WebSocket 订阅 URI（按 URI 精确订阅）
+### 10.2 WebSocket 订阅 URI
 
-| URI | 用途 |
-|-----|------|
-| `/lol-summoner/v1/current-summoner` | 当前登录召唤师变化；驱动当前账号生涯页刷新 |
-| `/lol-gameflow/v1/gameflow-phase` | 阶段切换驱动快照刷新 |
-| `/lol-gameflow/v1/session` | 对局会话变化 |
-| `/lol-lobby/v2/lobby` | 房间变化 |
-| `/lol-matchmaking/v1/search` | 匹配状态变化 |
-| `/lol-matchmaking/v1/ready-check` | 弹窗/自动接受触发 |
-| `/lol-champ-select/v1/session` | BP 过程驱动 |
+订阅 URI 与 REST 相对路径对应，须加前导 `/` 并精确匹配。
 
-### 10.3 外部数据源（公共 HTTPS，正常证书校验，无 LCU 凭据）
+| URI | 触发更新 |
+| --- | --- |
+| `/lol-summoner/v1/current-summoner` | 当前账号生涯页 |
+| `/lol-gameflow/v1/gameflow-phase`、`/lol-gameflow/v1/session` | 阶段快照、对局会话 |
+| `/lol-lobby/v2/lobby`、`/lol-matchmaking/v1/search` | 房间、匹配状态 |
+| `/lol-matchmaking/v1/ready-check` | 就绪提示与自动接受 |
+| `/lol-champ-select/v1/session` | 选人过程 |
 
-| 端点 | 用途 | 调用方 |
-|------|------|--------|
-| `https://x1-6833.native.qq.com/x1/6833/1061021&3af49f?lane=&tier=&dtstatdate=&ijob=all&gamequeueconfigid=420&championid=666` | 英雄梯度/胜率榜（国服数据） | `GameService.GetChampionRankAsync` |
-| `https://lol.qq.com/act/lbp/common/guides/champDetail/champDetail_{id}.js` | 英雄克制关系、峡谷分路推荐符文 | `GameService.GetRuneRecommendationsAsync` |
-| `https://www.wegame.com.cn/lol/resources/js/champion/recommend/{id}.js` | 大乱斗推荐符文、峡谷推荐降级 | `GameService.GetRuneRecommendationsAsync` |
+### 10.3 外部数据源
 
-约定：外部端点必须走与 LCU 相同的 `IHttpService`（`ShouldAuthenticate` 保证不会附带 LCU 凭据）；返回多为 JS/JSONP 风格文本，按字符串获取、自行解析，禁止用 `GetAsync<T>` 直接反序列化。
+以下公共 HTTPS 端点统一通过 `IHttpService` 访问，正常校验证书且不附带 LCU 凭据。用字符串读取并解析 JS/JSONP，禁止直接用 `GetAsync<T>` 反序列化。
 
----
+| `GameService` 方法 | 数据源与用途 |
+| --- | --- |
+| `GetChampionRankAsync` | `https://x1-6833.native.qq.com/x1/6833/1061021&3af49f?lane=&tier=&dtstatdate=&ijob=all&gamequeueconfigid=420&championid=666` 国服英雄梯度与胜率 |
+| `GetRuneRecommendationsAsync` | `https://lol.qq.com/act/lbp/common/guides/champDetail/champDetail_{id}.js` 英雄克制与峡谷分路推荐 |
+| `GetRuneRecommendationsAsync` | `https://www.wegame.com.cn/lol/resources/js/champion/recommend/{id}.js` 大乱斗推荐与峡谷回退 |
 
 ## 11. 新增功能检查清单
 
-新增一个依赖 LCU 的功能时，按顺序自检：
-
-1. [ ] 端点是否已存在于 §10.1？存在则复用对应服务，不新增调用点。
-2. [ ] 新端点常量在服务类顶部集中声明，接口与实现同步添加。
-3. [ ] 方法签名含 `CancellationToken` 默认值并透传。
-4. [ ] 查询参数已 `UrlEncode`；返回行为（未初始化/404）已写明注释。
-5. [ ] 需要实时性 → 用 `ILeagueClient.Subscribe(uri, ...)`，并在销毁时 `Unsubscribe`。
-6. [ ] 状态需要跨模块共享 → 扩展快照（§8），不发自定义全局事件。
-7. [ ] 日志不含 token；异常路径不吞错。
-8. [ ] 服务保持单例注册；ViewModel 只依赖接口。
-9. [ ] 为服务补充 xUnit 测试（Moq 打桩 `IHttpService` / `ILeagueClient`）。
-
----
-
-## 12. 已知技术债（改造时按本文收敛）
-
-| 项 | 现状 | 目标 |
-|----|------|------|
-| `ClientListener` | 旧 WebSocket 实现（Rx + Websocket.Client），重连/生命周期不如 `LeagueClient` 严谨 | 下线，统一 `ILeagueClient` |
-| `MatchService` 端点前导 `/` | 常量为 `/lol-...`，与其他服务不一致 | 去掉前导 `/` |
-| `GameService.BanChampionAsync` | body `type` 误写为 `"pick"`（应 `"ban"`） | 修正并补测试 |
-| `ClientService.GetCommandLines` | `[Obsolete]` 旧实现残留 | 删除 |
+- [ ] 复用已有端点。新增时同步接口、常量、实现、单例注册与注释，ViewModel 只依赖接口。
+- [ ] 检查查询编码、取消透传、未初始化与 404 的返回值、异常记录和凭据保护。
+- [ ] 实时订阅成对注册与解除。跨模块共享状态使用快照，验证阶段去重及阵容加载边界。
+- [ ] 使用 xUnit 和 Moq 模拟 `IHttpService` 或 `ILeagueClient`，为改动的服务补充测试。
