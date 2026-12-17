@@ -191,7 +191,7 @@
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="42" />
-                        <ColumnDefinition Width="48" />
+                        <ColumnDefinition Width="44" />
                         <ColumnDefinition Width="28" />
                         <ColumnDefinition />
                         <ColumnDefinition Width="150" />
@@ -216,8 +216,8 @@
 
                     <Border
                         Grid.Column="1"
-                        Width="46"
-                        Height="46"
+                        Width="42"
+                        Height="42"
                         VerticalAlignment="Center"
                         Background="{DynamicResource SecondaryRegionBrush}"
                         CornerRadius="8">
@@ -250,17 +250,24 @@
                             <RowDefinition />
                             <RowDefinition />
                         </Grid.RowDefinitions>
-                        <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                        <Grid HorizontalAlignment="Left" VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
                             <TextBlock
-                                MaxWidth="164"
+                                VerticalAlignment="Center"
                                 FontSize="14"
                                 FontWeight="SemiBold"
                                 Foreground="{DynamicResource PrimaryTextBrush}"
                                 Text="{Binding DisplayName}"
                                 TextTrimming="CharacterEllipsis" />
                             <Border
+                                Grid.Column="1"
                                 Margin="6,0,0,0"
                                 Padding="6,2"
+                                VerticalAlignment="Center"
                                 Background="{DynamicResource InfoBrush}"
                                 CornerRadius="8"
                                 Visibility="{Binding IsLocalPlayer, Converter={StaticResource Boolean2VisibilityConverter}}">
@@ -270,6 +277,8 @@
                                     Text="{DynamicResource Match.Live.LocalTag}" />
                             </Border>
                             <Button
+                                Grid.Column="2"
+                                VerticalAlignment="Center"
                                 AutomationProperties.Name="{DynamicResource Match.Live.OpenProfile}"
                                 Command="{Binding DataContext.OpenPlayerCommand, RelativeSource={RelativeSource AncestorType={x:Type UserControl}}}"
                                 CommandParameter="{Binding}"
@@ -277,7 +286,7 @@
                                 Style="{StaticResource LiveInlineButton}"
                                 ToolTip="{DynamicResource Match.Live.OpenProfile}"
                                 Visibility="{Binding CanOpenProfile, Converter={StaticResource Boolean2VisibilityConverter}}" />
-                        </StackPanel>
+                        </Grid>
                         <Grid Grid.Row="1">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition />
@@ -449,9 +458,11 @@
                             VerticalAlignment="Top"
                             Background="{DynamicResource SecondaryRegionBrush}"
                             CornerRadius="2"
-                            SnapsToDevicePixels="True" />
+                            SnapsToDevicePixels="True"
+                            UseLayoutRounding="True" />
                         <ItemsControl
                             Height="9"
+                            Margin="0,0,-2,0"
                             VerticalAlignment="Top"
                             ItemsSource="{Binding RecentResults}"
                             SnapsToDevicePixels="True"

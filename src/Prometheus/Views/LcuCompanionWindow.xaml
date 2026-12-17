@@ -303,7 +303,7 @@
                                 Foreground="{DynamicResource PrimaryTextBrush}"
                                 Text="{Binding KdaText}" />
                         </Grid>
-                        <Grid Grid.Row="2" VerticalAlignment="Center">
+                        <Grid Grid.Row="2">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition />
                                 <ColumnDefinition Width="Auto" />

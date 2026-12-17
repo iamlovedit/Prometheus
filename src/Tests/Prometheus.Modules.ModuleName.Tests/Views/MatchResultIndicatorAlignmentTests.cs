@@ -32,6 +32,17 @@ namespace Prometheus.Modules.ModuleName.Tests.Views
         }
 
         [Fact]
+        public void AppManifest_DeclaresPerMonitorV2DpiAwareness()
+        {
+            var document = XDocument.Load(GetSourcePath("Prometheus", "app.manifest"));
+            XNamespace smi2005 = "http://schemas.microsoft.com/SMI/2005/WindowsSettings";
+            XNamespace smi2016 = "http://schemas.microsoft.com/SMI/2016/WindowsSettings";
+
+            Assert.Equal("true/pm", document.Descendants(smi2005 + "dpiAware").Single().Value);
+            Assert.Equal("PerMonitorV2", document.Descendants(smi2016 + "dpiAwareness").Single().Value);
+        }
+
+        [Fact]
         public void LivePlayerResultStrip_EnablesLayoutRoundingAndPixelSnapping()
         {
             var document = XDocument.Load(GetSourcePath(
@@ -42,6 +53,25 @@ namespace Prometheus.Modules.ModuleName.Tests.Views
 
             Assert.Equal("True", strip.Attribute("SnapsToDevicePixels")?.Value);
             Assert.Equal("True", strip.Attribute("UseLayoutRounding")?.Value);
+            Assert.Equal("0,0,-2,0", strip.Attribute("Margin")?.Value);
+
+            var emptyTrack = Assert.Single(strip.Parent!
+                .Elements(Presentation + "Border")
+                .Where(border => border.Attribute("Height")?.Value == "9"));
+            Assert.Equal("True", emptyTrack.Attribute("UseLayoutRounding")?.Value);
+
+            var championAvatar = Assert.Single(document
+                .Descendants(Presentation + "Border")
+                .Where(border => border.Attribute("Grid.Column")?.Value == "1" &&
+                    border.Elements(Presentation + "Image").Any(image =>
+                        image.Attribute("Source")?.Value == "{Binding ChampionIcon}")));
+            Assert.Equal("42", championAvatar.Attribute("Width")?.Value);
+            Assert.Equal("42", championAvatar.Attribute("Height")?.Value);
+
+            var displayNameText = Assert.Single(document
+                .Descendants(Presentation + "TextBlock")
+                .Where(text => text.Attribute("Text")?.Value == "{Binding DisplayName}"));
+            Assert.Equal("Grid", displayNameText.Parent?.Name.LocalName);
         }
 
         [Fact]
@@ -60,6 +90,7 @@ namespace Prometheus.Modules.ModuleName.Tests.Views
                 .Where(control => control.Attribute("ItemsSource")?.Value == "{Binding RecentResults}"));
             Assert.Equal("True", strip.Attribute("SnapsToDevicePixels")?.Value);
             Assert.Equal("True", strip.Attribute("UseLayoutRounding")?.Value);
+            Assert.Null(strip.Parent?.Attribute("VerticalAlignment"));
         }
 
         [Fact]
@@ -73,6 +104,15 @@ namespace Prometheus.Modules.ModuleName.Tests.Views
 
             Assert.Equal("True", results.Attribute("SnapsToDevicePixels")?.Value);
             Assert.Equal("True", results.Attribute("UseLayoutRounding")?.Value);
+
+            var glyph = Assert.Single(results
+                .Descendants(Presentation + "TextBlock")
+                .Where(text => text.Attribute(Xaml + "Name")?.Value == "ResultGlyph"));
+            Assert.Equal("×", glyph.Attribute("Text")?.Value);
+            Assert.Contains(results.Descendants(Presentation + "Setter"), setter =>
+                setter.Attribute("TargetName")?.Value == "ResultGlyph" &&
+                setter.Attribute("Property")?.Value == "Text" &&
+                setter.Attribute("Value")?.Value == "✓");
 
             var legendPanel = Assert.Single(document
                 .Descendants(Presentation + "StackPanel")

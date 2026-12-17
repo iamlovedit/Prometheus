@@ -371,19 +371,28 @@
                                                         Height="24"
                                                         Margin="4"
                                                         Background="{DynamicResource DangerBrush}"
-                                                        CornerRadius="14"
-                                                        ToolTip="{DynamicResource Career.Preview.Loss}" />
+                                                        CornerRadius="12"
+                                                        ToolTip="{DynamicResource Career.Preview.Loss}">
+                                                        <TextBlock
+                                                            x:Name="ResultGlyph"
+                                                            HorizontalAlignment="Center"
+                                                            VerticalAlignment="Center"
+                                                            FontSize="12"
+                                                            FontWeight="Bold"
+                                                            Foreground="White"
+                                                            Text="×" />
+                                                    </Border>
                                                     <DataTemplate.Triggers>
                                                         <DataTrigger Binding="{Binding IsWin}" Value="True">
                                                             <Setter TargetName="ResultBubble" Property="Background" Value="{DynamicResource SuccessBrush}" />
                                                             <Setter TargetName="ResultBubble" Property="ToolTip" Value="{DynamicResource Career.Preview.Win}" />
-
+                                                            <Setter TargetName="ResultGlyph" Property="Text" Value="✓" />
                                                         </DataTrigger>
                                                     </DataTemplate.Triggers>
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
-                                        <Grid Margin="3,5,3,0">
+                                        <Grid Margin="6,6,6,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition />
                                                 <ColumnDefinition Width="Auto" />
